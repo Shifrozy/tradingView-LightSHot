@@ -1,0 +1,467 @@
+// LiquidSight Enhanced - Advanced Order Block & Liquidity Analysis Tool v2.0
+// Copyright (c) 2025
+//@version=6
+indicator("LiquidSight Enhanced", "LSE", overlay=true, max_boxes_count=500, max_labels_count=500, max_lines_count=500)
+
+// === Enhancement #1: Input Organization and UI Improvements === //
+var string G_GENERAL = "🔧 General Settings"
+var string G_THRESHOLDS = "📊 Thresholds & Filters"
+var string G_TIMEFRAMES = "⌚ Timeframe Settings"
+var string G_DISPLAY = "🎨 Display Settings"
+var string G_ALERTS = "🔔 Alert Settings"
+var string G_FILTERS = "🔍 Advanced Filters"
+var string G_DEBUG = "⚙️ Debug Settings"
+
+// === Core Data Types === //
+
+// State indices for better readability
+var int OB_STATE = 0
+var int POB_STATE = 1
+var int HOB_STATE = 2
+var int PHOB_STATE = 3
+var int MITIGATED_HOB_STATE = 4
+var int PBB_STATE = 5
+
+// Enhanced Order Block (OB) type
+type OB
+    int barIndex         // Index where detected
+    int barTime          // Time of the bar
+    float top           // Upper price boundary
+    float bottom        // Lower price boundary
+    bool bullish        // Direction flag
+    string state        // Current state
+    int fvgCount       // Reinforcement count
+    box display        // Visual box object
+    line equilibriumLine // Visual line object
+    label lbl          // Visual label object
+    string tf          // Timeframe
+    bool isPriceAbove  // Price position flag
+    float mitigationLevel // Current mitigation level
+    float size         // Size of the block
+    bool valid         // Validity flag
+
+// Enhanced Fair Value Gap (FVG) type
+type FVG
+    int barIndex     // Index where detected
+    float top        // Upper boundary
+    float bottom     // Lower boundary
+    string direction // "bullish" or "bearish"
+    string timeframe // Timeframe string
+    float size      // Gap size
+    bool valid      // Validity flag
+    bool processed  // Processing flag
+
+// Enhanced Alert type
+type Alert
+    float price
+    string message
+    string type
+    float distancePercent
+    int timeframe
+    int priority
+
+type Alert
+    float price
+    string message
+    string type
+    float distancePercent
+
+// === Enhancement #3: Percentage-based Thresholds === //
+// Thresholds now display as percentages but store as decimals
+var float thresholdOB = input.float(50, "OB Invalidation", minval=0, maxval=100, step=1, 
+     group=G_THRESHOLDS, tooltip="Percentage threshold for OB invalidation") / 100
+
+var float thresholdPOB = input.float(65, "POB/PHOB Invalidation", minval=0, maxval=100, step=1,
+     group=G_THRESHOLDS, tooltip="Percentage threshold for POB/PHOB invalidation") / 100
+
+var float thresholdHOB = input.float(75, "HOB Coverage", minval=0, maxval=100, step=1,
+     group=G_THRESHOLDS, tooltip="Percentage threshold for HOB coverage") / 100
+
+// === Enhancement #4: Granular Timeframe Control === //
+// Daily timeframes
+var bool enableDaily = input.bool(true, "Enable Daily", group=G_TIMEFRAMES, inline="daily")
+var string dailyTimeframes = input.string("1,2,3,4,5,8,13", "Daily TFs", group=G_TIMEFRAMES, 
+     tooltip="Comma-separated list of daily timeframes (e.g., 1,2,3,4,5)")
+
+// Weekly timeframes
+var bool enableWeekly = input.bool(true, "Enable Weekly", group=G_TIMEFRAMES, inline="weekly")
+var string weeklyTimeframes = input.string("1,2", "Weekly TFs", group=G_TIMEFRAMES,
+     tooltip="Comma-separated list of weekly timeframes (e.g., 1,2)")
+
+// Monthly timeframes
+var bool enableMonthly = input.bool(true, "Enable Monthly", group=G_TIMEFRAMES, inline="monthly")
+var string monthlyTimeframes = input.string("1", "Monthly TFs", group=G_TIMEFRAMES,
+     tooltip="Comma-separated list of monthly timeframes (e.g., 1,3,6)")
+
+// === Enhancement #5: Display Controls === //
+var bool showEquilibriumOnly = input.bool(false, "Equilibrium Display Only", group=G_DISPLAY,
+     tooltip="Show equilibrium lines instead of boxes for all levels")
+
+var color equilibriumBullColor = input.color(color.new(#00FF00, 0), "Equilibrium Bull", inline="eq1", group=G_DISPLAY)
+var color equilibriumBearColor = input.color(color.new(#FF0000, 0), "Equilibrium Bear", inline="eq1", group=G_DISPLAY)
+
+// === Enhancement #6: Alert Settings === //
+var bool enablePriceAlerts = input.bool(false, "Enable Price Alerts", group=G_ALERTS)
+var float alertDistancePercent = input.float(1.0, "Alert Distance %", minval=0.1, maxval=10, step=0.1,
+     tooltip="Trigger alert when price is within this % of any level", group=G_ALERTS)
+
+// === Enhancement #7: Lookback & Filtering === //
+var int maxLookbackBars = input.int(1000, "Max Lookback Bars", minval=100, maxval=10000,
+     tooltip="Maximum number of bars to process", group=G_FILTERS)
+
+var float minFvgSize = input.float(0.1, "Min FVG Size %", minval=0.01, maxval=5.0, step=0.01,
+     tooltip="Minimum FVG size as percentage of price", group=G_FILTERS)
+
+var bool filterWeekendGaps = input.bool(true, "Filter Weekend Gaps", group=G_FILTERS,
+     tooltip="Exclude FVGs that form over weekends")
+
+// === Core Processing Functions === //
+
+// Enhancement #8: Advanced FVG Detection
+detectFVG(high0, high2, low0, low2, bar_index0, tf) =>
+    var FVG fvg = na
+    
+    if bar_index0 > 2 and bar_index0 <= maxLookbackBars
+        // Enhanced size calculations
+        float priceLevel = (high0 + low0) / 2
+        float minGapSize = priceLevel * minFvgSize / 100
+        
+        // Weekend gap filtering
+        bool isValidTime = true
+        if filterWeekendGaps
+            isValidTime := dayofweek(time) != 1 or (dayofweek(time) == 1 and hour < 2)
+        
+        // Bearish FVG detection with enhanced filtering
+        if low2 > high0
+            float gap = low2 - high0
+            if gap >= minGapSize and isValidTime
+                fvg := FVG.new(
+                    barIndex = bar_index0,
+                    top = low2,
+                    bottom = high0,
+                    direction = "bearish",
+                    timeframe = tf,
+                    size = gap,
+                    valid = true,
+                    processed = false
+                )
+        
+        // Bullish FVG detection with enhanced filtering
+        else if high2 < low0
+            float gap = low0 - high2
+            if gap >= minGapSize and isValidTime
+                fvg := FVG.new(
+                    barIndex = bar_index0,
+                    top = low0,
+                    bottom = high2,
+                    direction = "bullish",
+                    timeframe = tf,
+                    size = gap,
+                    valid = true,
+                    processed = false
+                )
+    fvg
+
+// === Enhanced Mitigation Detection System === //
+
+// Enhancement #4: Improved Mitigation Calculation
+getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, ob) =>
+    float mitigation = 0.0
+    
+    if ob.barIndex + 2 >= bar_index0
+        mitigation := 0.0
+    else
+        // Enhanced boundary calculations
+        float upperWick = high1 - math.max(open1, close1)
+        float lowerWick = math.min(open1, close1) - low1
+        float wickRange = ob.top - ob.bottom
+        
+        // Direction-specific calculations
+        if ob.bullish
+            float bullOverlap = math.max(0, math.min(ob.top, high1) - math.max(ob.bottom, low1))
+            mitigation := math.min(1.0, bullOverlap / wickRange)
+        else
+            float bearOverlap = math.max(0, math.min(ob.top, high1) - math.max(ob.bottom, low1))
+            mitigation := math.min(1.0, bearOverlap / wickRange)
+        
+        // Apply threshold adjustments
+        if ob.state == "POB" or ob.state == "PHOB"
+            mitigation := mitigation * (1 + thresholdPOB)
+        else if ob.state == "HOB"
+            mitigation := mitigation * (1 + thresholdHOB)
+            
+    mitigation
+
+// Enhancement #4: Improved Body Mitigation
+getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, ob) =>
+    float mitigation = 0.0
+    
+    if ob.barIndex + 2 >= bar_index0
+        mitigation := 0.0
+    else
+        // Enhanced body overlap calculation
+        float bodyTop = math.max(open1, close1)
+        float bodyBottom = math.min(open1, close1)
+        float bodyRange = bodyTop - bodyBottom
+        
+        // Calculate effective overlap
+        float overlap = math.max(0, 
+             math.min(ob.top, bodyTop) - math.max(ob.bottom, bodyBottom))
+             
+        // Calculate mitigation with size consideration
+        float sizeAdjustment = ob.size > 0 ? 
+             math.min(1.0, bodyRange / ob.size) : 1.0
+             
+        mitigation := math.min(1.0, overlap / (ob.top - ob.bottom)) * sizeAdjustment
+        
+        // Apply state-specific thresholds
+        if ob.state == "POB" or ob.state == "PHOB"
+            mitigation := mitigation * (1 + thresholdPOB)
+        else if ob.state == "HOB"
+            mitigation := mitigation * (1 + thresholdHOB)
+    
+    mitigation
+
+// Enhancement #13: Mathematical Accuracy Improvements
+calculateMitigationLevel(OB ob, float high, float low, float open, float close) =>
+    // Calculate both wick and body mitigation
+    float wickMit = getWickMitigation(high, high, high, low, low, low, open, close, bar_index, ob)
+    float bodyMit = getBodyMitigation(high, high, low, low, open, close, bar_index, ob)
+    
+    // Use the more significant mitigation value
+    float finalMitigation = math.max(wickMit, bodyMit)
+    
+    // Apply reinforcement adjustments
+    if ob.fvgCount > 0
+        finalMitigation := finalMitigation * (1 + 0.1 * ob.fvgCount)
+        
+    math.min(1.0, finalMitigation)
+
+// === Enhancement #10: Generic Timeframe Processing === //
+processTf(string tf, map<string, ObStateMap> tfOBMap) =>
+    if na(tf) or na(tfOBMap)
+        return
+        
+    candleData = request.security(syminfo.tickerid, tf,
+        [high[0], high[1], high[2],
+         low[0], low[1], low[2],
+         open[0], open[1],
+         close[0], close[1],
+         time[1]], gaps=barmerge.gaps_on)
+         
+    if na(candleData)
+        return
+        
+    [h0, h1, h2, l0, l1, l2, o0, o1, c0, c1, t1] = candleData
+    
+    // Skip if data is incomplete
+    if na(h2) or na(l2)
+        return
+        
+    // Process candle data
+    processOneCandle(tfOBMap, tf, h0, h1, h2, l0, l1, l2, o0, o1, c0, c1, bar_index, t1)
+
+// === Enhancement #11: Alert Generation === //
+checkAlertConditions(Level[] levels) =>
+    if not enablePriceAlerts
+        return
+        
+    var Alert[] pendingAlerts = array.new<Alert>()
+    
+    for level in levels
+        if not level.active
+            continue
+            
+        distancePercent = math.abs(close - level.price) / close * 100
+        
+        if distancePercent <= alertDistancePercent
+            alert = Alert.new(
+                price = level.price,
+                message = str.format("Price approaching {0} {1} at {2} ({3}% away)",
+                    level.bullish ? "Bullish" : "Bearish",
+                    level.type,
+                    str.tostring(level.price, "#.##"),
+                    str.tostring(distancePercent, "#.##")),
+                type = level.type,
+                distancePercent = distancePercent
+            )
+            array.push(pendingAlerts, alert)
+    
+    // Trigger alerts
+    for alert in pendingAlerts
+        alert.new(alert.message)
+
+// === Enhanced Visualization System === //
+
+// Enhancement #5: Advanced Level Visualization
+visualizeLevel(OB ob) =>
+    if na(ob) or ob.state == "Invalid"
+        return
+        
+    // Calculate equilibrium price
+    float eqPrice = (ob.top + ob.bottom) / 2
+    
+    if showEquilibriumOnly
+        // Enhanced equilibrium line visualization
+        color eqColor = ob.bullish ? equilibriumBullColor : equilibriumBearColor
+        color emphasisColor = ob.fvgCount > 0 ? color.new(eqColor, 20) : eqColor
+        
+        ob.equilibriumLine := line.new(
+            x1 = ob.barTime,
+            y1 = eqPrice,
+            x2 = time,
+            y2 = eqPrice,
+            color = emphasisColor,
+            style = line.style_dashed,
+            width = math.min(3, 1 + ob.fvgCount),
+            extend = extend.right
+        )
+        
+        // Add reinforcement indicator
+        if ob.fvgCount > 0
+            label.new(
+                x = time,
+                y = eqPrice,
+                text = "★" + str.tostring(ob.fvgCount),
+                color = color.new(emphasisColor, 50),
+                style = label.style_none,
+                textcolor = emphasisColor,
+                size = size.tiny
+            )
+    else
+        // Enhanced box visualization
+        color boxColor = getStateColor(ob)
+        color borderColor = ob.fvgCount > 0 ? 
+             color.new(boxColor, 30) : color.new(boxColor, 50)
+        
+        ob.display := box.new(
+            left = ob.barTime,
+            right = time,
+            top = ob.top,
+            bottom = ob.bottom,
+            bgcolor = boxColor,
+            border_color = borderColor,
+            border_width = math.min(3, 1 + ob.fvgCount),
+            extend = extend.right
+        )
+        
+        // Add state label with reinforcement
+        string labelText = ob.state
+        if ob.fvgCount > 0
+            labelText += "(" + str.tostring(ob.fvgCount) + "★)"
+            
+        ob.lbl := label.new(
+            x = time,
+            y = eqPrice,
+            text = labelText,
+            color = color.new(boxColor, 70),
+            style = label.style_label_left,
+            textcolor = color.white,
+            size = size.small
+        )
+
+// Get color based on OB state and reinforcement
+getStateColor(OB ob) =>
+    baseColor = switch ob.state
+        "OB" => ob.bullish ? normalOBBullColor : normalOBBearColor
+        "HOB" => ob.bullish ? color.new(#00FF00, 70) : color.new(#FF0000, 70)
+        "PHOB" => color.new(#0000FF, 70)
+        "POB" => color.new(#FFA500, 70)
+        "PBB" => color.new(#800080, 70)
+        => color.new(#808080, 70)
+    
+    // Adjust transparency based on reinforcement
+    if ob.fvgCount > 0
+        transparencyAdjust = math.max(0, 70 - (ob.fvgCount * 10))
+        color.new(baseColor, transparencyAdjust)
+    else
+        baseColor
+
+// === Enhanced Main Execution System === //
+
+// Process all enabled timeframes in parallel
+processTimeframes() =>
+    if not barstate.islast
+        return
+    
+    var map<string, bool> processedTFs = map.new<string, bool>()
+    
+    // Process daily timeframes
+    if enableDaily
+        dailyTFs = str.split(dailyTimeframes, ",")
+        for dailyTF in dailyTFs
+            tf = dailyTF + "D"
+            if not processedTFs.get(tf)
+                processTf(tf, tfOBMap)
+                processedTFs.put(tf, true)
+    
+    // Process weekly timeframes
+    if enableWeekly
+        weeklyTFs = str.split(weeklyTimeframes, ",")
+        for weeklyTF in weeklyTFs
+            tf = weeklyTF + "W"
+            if not processedTFs.get(tf)
+                processTf(tf, tfOBMap)
+                processedTFs.put(tf, true)
+    
+    // Process monthly timeframes
+    if enableMonthly
+        monthlyTFs = str.split(monthlyTimeframes, ",")
+        for monthlyTF in monthlyTFs
+            tf = monthlyTF + "M"
+            if not processedTFs.get(tf)
+                processTf(tf, tfOBMap)
+                processedTFs.put(tf, true)
+
+// Main execution loop
+if barstate.islast
+    // Process timeframes
+    processTimeframes()
+    
+    // Get final OBs with state management
+    [finalOBs, finalStates] = getFinalObs(tfOBMap)
+    
+    // Apply advanced filtering
+    OB[] filteredOBs = array.new<OB>()
+    for ob in finalOBs
+        if ob.valid and bar_index - ob.barIndex <= maxLookbackBars
+            // Size-based filtering
+            float minSize = close * minFvgSize / 100
+            if ob.size >= minSize
+                array.push(filteredOBs, ob)
+    
+    // Sort OBs by importance
+    sortedOBs = array.sort(filteredOBs, function(a, b) => 
+        // Primary sort by reinforcement count
+        if a.fvgCount != b.fvgCount
+            a.fvgCount > b.fvgCount ? 1 : -1
+        // Secondary sort by size
+        else if a.size != b.size
+            a.size > b.size ? 1 : -1
+        // Finally sort by recency
+        else
+            a.barIndex > b.barIndex ? 1 : -1
+    )
+    
+    // Clear previous visualizations
+    if array.size(sortedOBs) > 0
+        clearVisualizations()
+    
+    // Apply visualization with enhanced features
+    for ob in sortedOBs
+        visualizeLevel(ob)
+        
+        // Check alert conditions
+        if enablePriceAlerts
+            float distancePercent = math.abs(close - ((ob.top + ob.bottom) / 2)) / close * 100
+            if distancePercent <= alertDistancePercent
+                alertMessage = str.format("{0} {1} Level Alert: Price within {2}% at {3}",
+                    ob.bullish ? "Bullish" : "Bearish",
+                    ob.state,
+                    str.tostring(distancePercent, "#.##"),
+                    str.tostring((ob.top + ob.bottom) / 2, "#.##"))
+                alert(alertMessage)
+    
+    // Update statistics table
+    if array.size(sortedOBs) > 0
+        updateStatisticsTable(sortedOBs)

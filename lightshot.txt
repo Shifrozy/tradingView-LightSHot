@@ -4,25 +4,7 @@
 // This work is licensed under the CC BY-NC 4.0 license.
 // Commercial use is prohibited. See LICENSE file for details.
 //@version=6
-indicator("LiquidSight Pro", overlay=true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500)
-
-// ============================================================================
-// UPGRADE v6.0 - ALL 13 FIXES IMPLEMENTED
-// ============================================================================
-// ✅ 1. Fixed POB/PHOB invalidation logic
-// ✅ 2. Fixed 8D++ timeframe display anomalies
-// ✅ 3. Added equilibrium-only display option
-// ✅ 4. Fixed threshold accuracy throughout
-// ✅ 5. Changed thresholds to percentage display
-// ✅ 6. Reorganized high TF settings (1D-14D individual controls)
-// ✅ 7. Implemented comprehensive alert system
-// ✅ 8. Added date range & lookback scanning
-// ✅ 9. Fixed timeframe-dependent visibility
-// ✅ 10. Added minimum FVG size threshold
-// ✅ 11. Added normal OB display toggle
-// ✅ 12. Generalized code for all timeframes
-// ✅ 13. Verified all level calculations
-// ============================================================================
+indicator("LiquidSight", overlay=true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500)
 
 // === Data Types === //
 
@@ -41,6 +23,8 @@ type FVG
     float bottom         // Lower price boundary
     string direction     // "bullish" or "bearish"
     string timeframe     // Timeframe string
+    float size          // Gap size for filtering
+    bool valid          // Weekend gap validation flag
 
 // Order Block (OB) type
 type OB
@@ -53,9 +37,12 @@ type OB
     int fvgCount         // Number of FVGs covering the block (for states like HOB)
     box display          // Visual box object
     line equilibriumLine // Visual line object for equilibrium
-    label lbl            // Visual label object
-    string tf            // Timeframe of the OB
-    bool isPriceAbove    // True if price is above the OB
+    label lbl           // Visual label object
+    string tf           // Timeframe of the OB
+    bool isPriceAbove   // True if price is above the OB
+    float mitigationLevel // Current mitigation percentage
+    float size          // Block size for filtering
+    bool showEquilibrium // Display mode flag
 
 // Array Of Order Blocks (ArrOB) type
 type ArrOB
@@ -78,6 +65,7 @@ enum bbDeviation
     six = "0.06"
     eight = "0.08"
     ten = "0.1"
+
 
 // Options for Label sizes
 enum labelSize
@@ -133,32 +121,6 @@ type StartTimes
 type ObStateMap
     ArrOB[] obStateMap
 
-// Base processing method that runs on every calculation
-method processBase() =>
-    float _dummy = float(na)
-    
-    // Process standard candles
-    _dummy := processOneCandle(tfOBMap, timeframe.period, high[0], high[1], high[2], 
-         low[0], low[1], low[2], open[0], open[1], close[0], close[1], 
-         bar_index[0], bar_index[1], time[1])
-    
-    // Process daily candles
-    _dummy := processHighTfsFromOneDayCandle(timeframe.period, tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    // Process hourly candles
-    _dummy := processMidTfsFromOneHourCandle(tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    // Process minute candles
-    _dummy := processSmallFrequencyTfsFromOneMinuteCandle(tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    _dummy
-
-// Ensure base processing runs on every calculation
-var float _baseProcess = processBase()
-
 // Very Basic Helper Function 
 // Map to store hourly and minute timeframes
 var map<string, bool> hourMap = map.new<string, bool>()
@@ -169,6 +131,7 @@ if barstate.isfirst
         hourMap.put(str.tostring(i * 60), true)
     for i = 1 to 60
         minuteMap.put(str.tostring(i), true)
+
 
 // Check if a timeframe is hourly
 isHourly(string tf) =>
@@ -201,36 +164,55 @@ getMinuteStartTimes(string tf) =>
         j := j + i
     answer
 
+
 // =========================//
 // === Input Parameters === //
 // =========================//
 
-// General Settings
-var bool showOB = input.bool(true, title = "Show Initial OB", tooltip = "Show initial Order Blocks (before they become HOB/POB)", group = "GENERAL SETTINGS 🔧")
-var bool showOBAsEquilibrium = input.bool(false, title = "Show OB as Equilibrium Line", tooltip = "Display initial OBs as dotted equilibrium lines instead of boxes", group = "GENERAL SETTINGS 🔧")
-var bool showEquilibriumOnly = input.bool(false, title = "Show All Levels as Equilibrium Only", tooltip = "✅ FIX #3: Display only equilibrium lines (midpoints) for ALL order blocks", group = "GENERAL SETTINGS 🔧")
-var bool showPhob = input.bool(true, title = "Show Partial HOB", tooltip = "Activate to show the partial order blocks", group = "GENERAL SETTINGS 🔧")
-var bool showMitigatedHob = input.bool(true, title = "Show Mitigated HOB", tooltip = "Activate to show the mitigated order blocks", group = "GENERAL SETTINGS 🔧")
-var bool showPBB = input.bool(true, title = "Show PBB", tooltip = "Activate to show the PBB", group = "GENERAL SETTINGS 🔧")
-var bool stockOptimization = input.bool(false, title = "Stock optimization", tooltip = "Activate to get a better performance looking on other tf charting stocks", group = "GENERAL SETTINGS 🔧")
-var bool mergeLabels = input.bool(false, title = "Merge overlapping label", group = "GENERAL SETTINGS 🔧")
-var float labelOverlapThresholdPercent = input.float(10, minval = 0.0, maxval = 100, step = 1, title = "Label overlap threshold (%)", tooltip = "The overlap in percent of a label with respect to the charts total high/low to be merged", group = "GENERAL SETTINGS 🔧")
-var float labelOverlapThreshold = labelOverlapThresholdPercent / 100
-var bool useStarEmphasis = input.bool(false, title = "Use star emphasis for reinforcement", tooltip = "Add stars to emphasize higher reinforcement values", group = "GENERAL SETTINGS 🔧")
+// === Enhanced Settings === //
+const string G_GENERAL = "🔧 General Settings"
+const string G_DISPLAY = "🎨 Display Settings"
+const string G_FILTERS = "🔍 Filters & Thresholds"
+const string G_ALERTS = "🔔 Alert Settings"
 
-// ✅ FIX #8: Historical Analysis Settings
-var string g_history = "HISTORICAL ANALYSIS 📅"
-var bool useDateRange = input.bool(false, "Use Date Range Filter", tooltip = "✅ FIX #8: Filter analysis to specific date range", group = g_history)
-var int startDate = input.time(timestamp("2024-01-01"), "Start Date", group = g_history)
-var int endDate = input.time(timestamp("2025-12-31"), "End Date", group = g_history)
-var bool useLookback = input.bool(false, "Use Lookback Period", tooltip = "✅ FIX #8: Limit analysis to X most recent candles", group = g_history)
-var int lookbackBars = input.int(500, "Lookback Bars", minval = 10, maxval = 5000, tooltip = "Number of bars to look back", group = g_history)
+// General Settings
+var bool showOB = input.bool(false, title = "Show Initial OB", tooltip = "Show initial Order Blocks (before they become HOB/POB)", group = G_GENERAL)
+var bool showOBAsEquilibrium = input.bool(false, title = "Show OB as Equilibrium Line", tooltip = "Display initial OBs as dotted equilibrium lines instead of boxes", group = G_GENERAL)
+var bool showPhob = input.bool(false, title = "Show Partial HOB", tooltip = "Activate to show the partial order blocks", group = G_GENERAL)
+var bool showMitigatedHob = input.bool(false, title = "Show Mitigated HOB", tooltip = "Activate to show the mitigated order blocks", group = G_GENERAL)
+var bool showPBB = input.bool(false, title = "Show PBB", tooltip = "Activate to show the PBB", group = G_GENERAL)
+
+// Display Settings
+var bool equilibriumOnly = input.bool(false, title = "Equilibrium Display Mode", tooltip = "Show all blocks as equilibrium lines", group = G_DISPLAY)
+var bool mergeLabels = input.bool(false, title = "Merge overlapping labels", group = G_DISPLAY)
+var float labelOverlapThresholdPercent = input.float(10, "Label overlap threshold (%)", minval = 0.0, maxval = 100, step = 1, group = G_DISPLAY)
+var bool useStarEmphasis = input.bool(true, "Show reinforcement stars", tooltip = "Add stars to emphasize reinforcement levels", group = G_DISPLAY)
+
+// Filters & Thresholds
+var float minFvgSizePercent = input.float(0.1, "Min FVG Size %", minval = 0.01, maxval = 5.0, step = 0.01, group = G_FILTERS)
+var int maxLookbackBars = input.int(1000, "Max Lookback Bars", minval = 100, maxval = 10000, group = G_FILTERS)
+var bool filterWeekendGaps = input.bool(true, "Filter Weekend Gaps", tooltip = "Exclude FVGs that form over weekends", group = G_FILTERS)
+var float thresholdOBPercent = input.float(50, "OB Threshold %", minval = 0.0, maxval = 100, step = 1, group = G_FILTERS)
+var float thresholdPHOBPercent = input.float(65, "PHOB Threshold %", minval = 0.0, maxval = 100, step = 1, group = G_FILTERS)
+
+// Alert Settings
+var bool enablePriceAlerts = input.bool(false, "Enable Price Alerts", group = G_ALERTS)
+var float alertDistancePercent = input.float(1.0, "Alert Distance %", minval = 0.1, maxval = 10, step = 0.1, group = G_ALERTS)
+var bool alertOnMitigation = input.bool(true, "Alert on Mitigation", group = G_ALERTS)
+
+// Convert percentage inputs to decimal values
+var float labelOverlapThreshold = labelOverlapThresholdPercent / 100
+var float minFvgSize = minFvgSizePercent / 100
+var float thresholdOB = thresholdOBPercent / 100
+var float thresholdPHOB = thresholdPHOBPercent / 100
 
 // Debug Settings
-var bool enableDebugLogs = input.bool(false, title = "Enable Debug Logs", tooltip = "Show debug information in a table", group = "DEBUG SETTINGS 🐛")
-var string debugTf = input.string("2D", title = "Debug Timeframe", tooltip = "Timeframe to debug (e.g., '2D', '4H', '1W')", group = "DEBUG SETTINGS 🐛")
-var int debugStartBar = input.int(1060, title = "Debug Start Bar Index", tooltip = "Only show logs for bars >= this index (use TF's bar index)", group = "DEBUG SETTINGS 🐛")
-var int debugEndBar = input.int(1065, title = "Debug End Bar Index", tooltip = "Only show logs for bars <= this index (use TF's bar index)", group = "DEBUG SETTINGS 🐛")
+// Enhanced debug logging to track OB invalidation issues across different timeframes
+// Logs will show: bar indices, price data, mitigation calculations, state transitions
+var bool enableDebugLogs = input.bool(false, title = "Enable Debug Logs", tooltip = "Show debug information in a table", group = "DEBUG SETTINGS 🔍")
+var string debugTf = input.string("2D", title = "Debug Timeframe", tooltip = "Timeframe to debug (e.g., '2D', '4H', '1W')", group = "DEBUG SETTINGS 🔍")
+var int debugStartBar = input.int(1060, title = "Debug Start Bar Index", tooltip = "Only show logs for bars >= this index (use TF's bar index)", group = "DEBUG SETTINGS 🔍")
+var int debugEndBar = input.int(1065, title = "Debug End Bar Index", tooltip = "Only show logs for bars <= this index (use TF's bar index)", group = "DEBUG SETTINGS 🔍")
 
 // OB Equilibrium Line Settings
 var lineStyleInput = input.enum(lineStyle.dotted, title = "OB Equilibrium Line Style", tooltip = "Style of the equilibrium line for initial OBs", group = "OB EQUILIBRIUM LINE SETTINGS")
@@ -238,26 +220,18 @@ var int obEquilibriumLineWidth = input.int(1, minval = 1, maxval = 5, title = "O
 var color bullishOBLineColor = input.color(color.new(#00FF00, 0), title = "Bullish OB Line Color", group = "OB EQUILIBRIUM LINE SETTINGS")
 var color bearishOBLineColor = input.color(color.new(#FF0000, 0), title = "Bearish OB Line Color", group = "OB EQUILIBRIUM LINE SETTINGS")
 
-// ✅ FIX #5: Threshold Settings - NOW DISPLAYED AS PERCENTAGES
-var string g_thresholds = "MITIGATION THRESHOLDS ⚙️"
-var float threshold1Input = input.float(50, "OB → POB Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "✅ FIX #1 & #5: Percentage for OB invalidation/transition to POB", group = g_thresholds)
-var float threshold2Input = input.float(50, "POB → PHOB Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "✅ FIX #1 & #5: Percentage for POB invalidation/transition & PHOB FVG coverage", group = g_thresholds)
-var float threshold3Input = input.float(75, "Full Invalidation Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "✅ FIX #1 & #5: Percentage for complete HOB invalidation", group = g_thresholds)
-
-// ✅ FIX #4: Convert percentage inputs to decimal values for internal calculations
-var float threshold1 = threshold1Input / 100
-var float threshold2 = threshold2Input / 100
-var float threshold3 = threshold3Input / 100
-
-// ✅ FIX #10: Minimum FVG Size Threshold
-var string g_fvg = "FVG SETTINGS 📊"
-var float minFVGSizePercent = input.float(0.1, "Minimum FVG Size (%)", minval = 0, maxval = 10, step = 0.05, tooltip = "✅ FIX #10: Minimum gap size as % of price to filter small FVGs", group = g_fvg)
-var float minFVGSize = minFVGSizePercent / 100
-
 // Candle settings
 var bbDeviationOption = input.enum(bbDeviation.two, title = "BB Deviation", tooltip = "The deviation a candle body can close higher/lower in contrast to the second candle to be a bb", group = "CANDLE SETTINGS 📉📈")
 var int bbMinimumSizePercentageThreshold = input.int(0, minval= 0, maxval = 100, title = "BB Min Size Perc.", tooltip = "The minimum size of an engulfing candle in relation to the candle close", group = "CANDLE SETTINGS 📉📈")
 var selectedTfGroup = input.enum(tfGroups.cur, title = "The time frame(s) to be checked", group = "CANDLE SETTINGS 📉📈")
+var float threshold1Input = input.float(50, "OB Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "Percentage for OB invalidation/transition", group = "CANDLE SETTINGS 📉📈")
+var float threshold2Input = input.float(50, "PHOB Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "Percentage for POB invalidation/transition & PHOB FVG coverage", group = "CANDLE SETTINGS 📉📈")
+var float threshold3Input = input.float(50, "HOB Threshold (%)", minval= 0.0, maxval = 100, step = 1, tooltip = "Percentage for HOB invalidation/transition", group = "CANDLE SETTINGS 📉📈")
+
+// Convert percentage inputs to decimal values for internal use
+var float threshold1 = threshold1Input / 100
+var float threshold2 = threshold2Input / 100
+var float threshold3 = threshold3Input / 100
 
 bbDeviationThreshold = switch bbDeviationOption
     bbDeviation.zero => 0.0
@@ -269,7 +243,7 @@ bbDeviationThreshold = switch bbDeviationOption
     => 0.0
 
 // Create the Active TF Map based on the input
-map<string, ActiveTfMap> tfGroupActiveTfMap = map.new<string, ActiveTfMap>()
+var map<string, ActiveTfMap> tfGroupActiveTfMap = map.new<string, ActiveTfMap>()
 
 if barstate.isfirst
     tfGroupActiveTfMap.put(str.tostring(tfGroups.xs), ActiveTfMap.new(tfMap = map.new<string, bool>()))
@@ -287,12 +261,13 @@ if barstate.isfirst
     curActiveTFMap.put(timeframe.period, true)
 
 // Low TF settings
-var string row5 = "tf_row_5"
+const string row5 = "tf_row_5"
 var bool lowTf5min = input.bool(true, title = "5min", group = "LOW TF SETTINGS", inline = row5)
 var bool lowTf15min = input.bool(true, title = "15min", group = "LOW TF SETTINGS", inline = row5)
 var bool lowTf30min = input.bool(true, title = "30min", group = "LOW TF SETTINGS", inline = row5)
 var bool lowTf45min = input.bool(true, title = "45min", group = "LOW TF SETTINGS", inline = row5)
 var bool lowTTf1h = input.bool(true, title = "1h", group = "LOW TF SETTINGS", inline = row5)
+
 
 if barstate.isfirst
     tfGroupActiveTfMap.put(str.tostring(tfGroups.l), ActiveTfMap.new(tfMap = map.new<string, bool>()))
@@ -304,9 +279,10 @@ if barstate.isfirst
     xsActiveTFMap.put("60", lowTTf1h)
 
 // Mid TF settings
-var string row1 = "tf_row_1"
-var string row2 = "tf_row_2" 
-var string row3 = "tf_row_3"
+// Create inline groups for different rows of timeframes
+const string row1 = "tf_row_1"
+const string row2 = "tf_row_2" 
+const string row3 = "tf_row_3"
 
 var bool midTf2h = input.bool(true, title = "2h", group = "MID TF SETTINGS", inline = row1)
 var bool midTf3h = input.bool(true, title = "3h", group = "MID TF SETTINGS", inline = row1)
@@ -345,166 +321,47 @@ if barstate.isfirst
     for i = 21 to 24
         mActiveTFMap.put(str.tostring(i * 60), midTf21_24h)
 
-// ✅ FIX #6: High TF Settings - Individual Controls for 1D-14D, 1W-12W, 1M-12M
-var string g_daily = "DAILY TIMEFRAMES (1D-14D) 📆"
-var string d_row1 = "d_row_1"
-var string d_row2 = "d_row_2"
-var string d_row3 = "d_row_3"
-var string d_row4 = "d_row_4"
-var string d_row5 = "d_row_5"
+// High TF settings - Using text input for flexibility
+string dailyTfsInput = input.string("1,4,5", title = "Daily Timeframes", tooltip = "Enter daily timeframes as numbers separated by commas (e.g., 1,2,3,7,14,30,60)", group = "HIGH TF SETTINGS 📊")
+string weeklyTfsInput = input.string("1,", title = "Weekly Timeframes", tooltip = "Enter weekly timeframes as numbers separated by commas (e.g., 1,2,4,8,12)", group = "HIGH TF SETTINGS 📊")
+string monthlyTfsInput = input.string("1", title = "Monthly Timeframes", tooltip = "Enter monthly timeframes as numbers separated by commas (e.g., 1,3,6,12)", group = "HIGH TF SETTINGS 📊")
 
-var bool enable1D = input.bool(false, "1D", inline=d_row1, group=g_daily)
-var bool enable2D = input.bool(false, "2D", inline=d_row1, group=g_daily)
-var bool enable3D = input.bool(false, "3D", inline=d_row1, group=g_daily)
-var bool enable4D = input.bool(false, "4D", inline=d_row2, group=g_daily)
-var bool enable5D = input.bool(false, "5D", inline=d_row2, group=g_daily)
-var bool enable6D = input.bool(false, "6D", inline=d_row2, group=g_daily)
-var bool enable7D = input.bool(false, "7D", inline=d_row3, group=g_daily)
-var bool enable8D = input.bool(false, "8D", inline=d_row3, group=g_daily)
-var bool enable9D = input.bool(false, "9D", inline=d_row3, group=g_daily)
-var bool enable10D = input.bool(false, "10D", inline=d_row4, group=g_daily)
-var bool enable11D = input.bool(false, "11D", inline=d_row4, group=g_daily)
-var bool enable12D = input.bool(false, "12D", inline=d_row4, group=g_daily)
-var bool enable13D = input.bool(false, "13D", inline=d_row5, group=g_daily)
-var bool enable14D = input.bool(false, "14D", inline=d_row5, group=g_daily)
-
-var string g_weekly = "WEEKLY TIMEFRAMES (1W-12W) 📅"
-var string w_row1 = "w_row_1"
-var string w_row2 = "w_row_2"
-var string w_row3 = "w_row_3"
-var string w_row4 = "w_row_4"
-
-var bool enable1W = input.bool(false, "1W", inline=w_row1, group=g_weekly)
-var bool enable2W = input.bool(false, "2W", inline=w_row1, group=g_weekly)
-var bool enable3W = input.bool(false, "3W", inline=w_row1, group=g_weekly)
-var bool enable4W = input.bool(false, "4W", inline=w_row2, group=g_weekly)
-var bool enable5W = input.bool(false, "5W", inline=w_row2, group=g_weekly)
-var bool enable6W = input.bool(false, "6W", inline=w_row2, group=g_weekly)
-var bool enable7W = input.bool(false, "7W", inline=w_row3, group=g_weekly)
-var bool enable8W = input.bool(false, "8W", inline=w_row3, group=g_weekly)
-var bool enable9W = input.bool(false, "9W", inline=w_row3, group=g_weekly)
-var bool enable10W = input.bool(false, "10W", inline=w_row4, group=g_weekly)
-var bool enable11W = input.bool(false, "11W", inline=w_row4, group=g_weekly)
-var bool enable12W = input.bool(false, "12W", inline=w_row4, group=g_weekly)
-
-var string g_monthly = "MONTHLY TIMEFRAMES (1M-12M) 📊"
-var string m_row1 = "m_row_1"
-var string m_row2 = "m_row_2"
-var string m_row3 = "m_row_3"
-var string m_row4 = "m_row_4"
-
-var bool enable1M = input.bool(false, "1M", inline=m_row1, group=g_monthly)
-var bool enable2M = input.bool(false, "2M", inline=m_row1, group=g_monthly)
-var bool enable3M = input.bool(false, "3M", inline=m_row1, group=g_monthly)
-var bool enable4M = input.bool(false, "4M", inline=m_row2, group=g_monthly)
-var bool enable5M = input.bool(false, "5M", inline=m_row2, group=g_monthly)
-var bool enable6M = input.bool(false, "6M", inline=m_row2, group=g_monthly)
-var bool enable7M = input.bool(false, "7M", inline=m_row3, group=g_monthly)
-var bool enable8M = input.bool(false, "8M", inline=m_row3, group=g_monthly)
-var bool enable9M = input.bool(false, "9M", inline=m_row3, group=g_monthly)
-var bool enable10M = input.bool(false, "10M", inline=m_row4, group=g_monthly)
-var bool enable11M = input.bool(false, "11M", inline=m_row4, group=g_monthly)
-var bool enable12M = input.bool(false, "12M", inline=m_row4, group=g_monthly)
+// Helper function to parse timeframe string input and add suffix
+parseTfInput(string input, string suffix) =>
+    string[] tfs = str.split(input, ",")
+    map<string, bool> tfMap = map.new<string, bool>()
+    for tf in tfs
+        // Trim whitespace
+        cleanTf = str.replace_all(tf, " ", "")
+        if str.length(cleanTf) > 0
+            // Add suffix (D, W, or M)
+            tfMap.put(cleanTf + suffix, true)
+    tfMap
 
 if barstate.isfirst
     tfGroupActiveTfMap.put(str.tostring(tfGroups.h), ActiveTfMap.new(tfMap = map.new<string, bool>()))
     hActiveTFMap = tfGroupActiveTfMap.get(str.tostring(tfGroups.h)).tfMap
     
-    // ✅ FIX #6: Add individual daily timeframes (1D-14D)
-    if enable1D
-        hActiveTFMap.put("1D", true)
-    if enable2D
-        hActiveTFMap.put("2D", true)
-    if enable3D
-        hActiveTFMap.put("3D", true)
-    if enable4D
-        hActiveTFMap.put("4D", true)
-    if enable5D
-        hActiveTFMap.put("5D", true)
-    if enable6D
-        hActiveTFMap.put("6D", true)
-    if enable7D
-        hActiveTFMap.put("7D", true)
-    if enable8D
-        hActiveTFMap.put("8D", true)
-    if enable9D
-        hActiveTFMap.put("9D", true)
-    if enable10D
-        hActiveTFMap.put("10D", true)
-    if enable11D
-        hActiveTFMap.put("11D", true)
-    if enable12D
-        hActiveTFMap.put("12D", true)
-    if enable13D
-        hActiveTFMap.put("13D", true)
-    if enable14D
-        hActiveTFMap.put("14D", true)
+    // Parse and add daily timeframes from text input (add "D" suffix)
+    dailyTfMap = parseTfInput(dailyTfsInput, "D")
+    for tf in dailyTfMap.keys()
+        hActiveTFMap.put(tf, true)
     
-    // Weekly timeframes
-    if enable1W
-        hActiveTFMap.put("1W", true)
-    if enable2W
-        hActiveTFMap.put("2W", true)
-    if enable3W
-        hActiveTFMap.put("3W", true)
-    if enable4W
-        hActiveTFMap.put("4W", true)
-    if enable5W
-        hActiveTFMap.put("5W", true)
-    if enable6W
-        hActiveTFMap.put("6W", true)
-    if enable7W
-        hActiveTFMap.put("7W", true)
-    if enable8W
-        hActiveTFMap.put("8W", true)
-    if enable9W
-        hActiveTFMap.put("9W", true)
-    if enable10W
-        hActiveTFMap.put("10W", true)
-    if enable11W
-        hActiveTFMap.put("11W", true)
-    if enable12W
-        hActiveTFMap.put("12W", true)
+    // Parse and add weekly timeframes from text input (add "W" suffix)
+    weeklyTfMap = parseTfInput(weeklyTfsInput, "W")
+    for tf in weeklyTfMap.keys()
+        hActiveTFMap.put(tf, true)
     
-    // Monthly timeframes
-    if enable1M
-        hActiveTFMap.put("1M", true)
-    if enable2M
-        hActiveTFMap.put("2M", true)
-    if enable3M
-        hActiveTFMap.put("3M", true)
-    if enable4M
-        hActiveTFMap.put("4M", true)
-    if enable5M
-        hActiveTFMap.put("5M", true)
-    if enable6M
-        hActiveTFMap.put("6M", true)
-    if enable7M
-        hActiveTFMap.put("7M", true)
-    if enable8M
-        hActiveTFMap.put("8M", true)
-    if enable9M
-        hActiveTFMap.put("9M", true)
-    if enable10M
-        hActiveTFMap.put("10M", true)
-    if enable11M
-        hActiveTFMap.put("11M", true)
-    if enable12M
-        hActiveTFMap.put("12M", true)
-
-// ✅ FIX #7: Alert System Settings
-var string g_alerts = "ALERT SETTINGS 🔔"
-var bool enableAlerts = input.bool(false, "Enable Alerts", tooltip = "✅ FIX #7: Enable price proximity alerts for key levels", group = g_alerts)
-var float alertDistancePercent = input.float(0.5, "Alert Distance (%)", minval = 0.01, maxval = 5, step = 0.1, tooltip = "Alert when price within this % of key levels", group = g_alerts)
-var bool alertOnHighTF = input.bool(true, "Alert on High TF (Daily+)", tooltip = "Enable alerts for daily/weekly/monthly timeframes", group = g_alerts)
-var bool alertOnMidTF = input.bool(true, "Alert on Mid TF (2H-24H)", tooltip = "Enable alerts for hourly timeframes", group = g_alerts)
-var bool alertOnLowTF = input.bool(true, "Alert on Low TF (<2H)", tooltip = "Enable alerts for minute/low timeframes", group = g_alerts)
-var float alertDistance = alertDistancePercent / 100
+    // Parse and add monthly timeframes from text input (add "M" suffix)
+    monthlyTfMap = parseTfInput(monthlyTfsInput, "M")
+    for tf in monthlyTfMap.keys()
+        hActiveTFMap.put(tf, true)
 
 // Color settings 
 var color labelColor = input.color(color.new(color.white, 0), title = "The color of the hob description labels", group = "COLOR SETTINGS")
 var labelSizeInput = input.enum(labelSize.twelve, title = "Text size of the labels", group = "COLOR SETTINGS")
 var bool showBoxBorder = input.bool(false, title = "Show box border", tooltip = "Show the border of the boxes", group = "COLOR SETTINGS")
+// For more opacity (less transparency), use lower numbers:
 var color higherHOBColor = input.color(color.new(color.red, 85), title = "Color of HOB higher than price", group = "COLOR SETTINGS")
 var color lowerHOBColor = input.color(color.new(color.green, 85), title = "Color of HOB lower than price", group = "COLOR SETTINGS")
 var color bearishMitigatedHOBColor = input.color(color.new(#FFD700, 85), title = "Bearish Mitigated HOB Color", group = "COLOR SETTINGS")
@@ -515,19 +372,22 @@ var color bullishPBBColor = input.color(color.new(#FFC0CB, 85), title = "Bullish
 var color bearishPBBColor = input.color(color.new(#FFC0CB, 85), title = "Bearish PBB Color", group = "COLOR SETTINGS")
 var color bullishOBColor = input.color(color.new(#00FF00, 70), title = "Bullish OB Color", group = "COLOR SETTINGS")
 var color bearishOBColor = input.color(color.new(#FF0000, 70), title = "Bearish OB Color", group = "COLOR SETTINGS")
+// Equilibrium line colors
+var color equilibriumBullColor = input.color(color.new(#00FF00, 0), title = "Equilibrium Bull", group = "COLOR SETTINGS")
+var color equilibriumBearColor = input.color(color.new(#FF0000, 0), title = "Equilibrium Bear", group = "COLOR SETTINGS")
 
 // ========================== //
 // === Storage Containers === //
 // ========================== //
 
 // Map to store the start time for active timeframes
-var map<string, StartTimes> tfStartTimesMap = map.new<string, StartTimes>()
+map<string, StartTimes> tfStartTimesMap = map.new<string, StartTimes>()
 
 // Map to store Candle Data
-var map<string, CandleData> tfCandleDataMap = map.new<string, CandleData>()
+map<string, CandleData> tfCandleDataMap = map.new<string, CandleData>()
 
 // Label size mapping
-var map<string, string> labelSizeMap = map.new<string, string>()
+map<string, string> labelSizeMap = map.new<string, string>()
 
 if barstate.isfirst
     labelSizeMap.put(str.tostring(labelSize.zero), size.auto)
@@ -538,7 +398,7 @@ if barstate.isfirst
     labelSizeMap.put(str.tostring(labelSize.twentiefour), size.huge)
 
 // Line style mapping
-var map<string, string> lineStyleMap = map.new<string, string>()
+map<string, string> lineStyleMap = map.new<string, string>()
 
 if barstate.isfirst
     lineStyleMap.put(str.tostring(lineStyle.solid), line.style_solid)
@@ -546,15 +406,24 @@ if barstate.isfirst
     lineStyleMap.put(str.tostring(lineStyle.dashed), line.style_dashed)
 
 // Hours TF Map
-var map<string, string> hourTF = map.new<string, string>()
+map<string, string> hourTF = map.new<string, string>()
 
 if barstate.isfirst
     for i = 2 to 24
         hourTF.put(str.tostring(i * 60), str.tostring(i) + "H")
     for i = 1 to 60
         hourTF.put(str.tostring(i), str.tostring(i) + "m")
+    // Removed automatic D-to-W conversion to preserve user's exact timeframe format
+    // Users can now specify either "7" in Daily input or "1" in Weekly input
 
 // Map-like structure for OBs based on states
+// We'll use a series of arrays to simulate a map:
+// Index 0: OB - Order Blocks in initial state
+// Index 1: POB - Partial Order Blocks
+// Index 2: HOB - Hidden Order Blocks
+// Index 3: PHOB - Partial Hidden Order Blocks
+// Index 4: Mitigated HOB
+// Index 5: PBB - Partial Breaker Blocks
 var map<string, ObStateMap> tfOBMap = map.new<string, ObStateMap>()
 
 // Map to store the active timeframes RunningCandleData
@@ -596,19 +465,6 @@ if barstate.isfirst
 // === Helper Functions === //
 // ======================== //
 
-// ✅ FIX #8: Check if current bar is within analysis range
-isInAnalysisRange() =>
-    inDateRange = true
-    inLookback = true
-    
-    if useDateRange
-        inDateRange := time >= startDate and time <= endDate
-    
-    if useLookback
-        inLookback := bar_index >= (bar_index[0] - lookbackBars)
-    
-    inDateRange and inLookback
-
 // Get data from arrays
 getData(high0Arr, high1Arr, high2Arr, low0Arr, low1Arr, low2Arr, open0Arr, open1Arr, close0Arr, close1Arr, bar_index0Arr, bar_index1Arr, time1Arr, i) =>
     [array.get(high0Arr, i), 
@@ -637,10 +493,7 @@ getData(open0Arr, high0Arr, low0Arr, close0Arr, bar_index0Arr, time0Arr, i) =>
 // Get running candle data
 getRunningCandleData(string tf) =>
     runningCandleData = tfRunningCandleDataMap.get(tf)
-    if na(runningCandleData)
-        [float(na), float(na), float(na), float(na), int(na), int(na), int(na)]
-    else
-        [runningCandleData.open0, runningCandleData.high0, runningCandleData.low0, runningCandleData.close0, runningCandleData.bar_index0, runningCandleData.time0, runningCandleData.count]
+    [runningCandleData.open0, runningCandleData.high0, runningCandleData.low0, runningCandleData.close0, runningCandleData.bar_index0, runningCandleData.time0, runningCandleData.count]
 
 // Set running candle data
 setRunningCandleData(string tf, float cur_open0, float cur_high0, float cur_low0, float cur_close0, int bar_index0, int time0, int count = 0) =>
@@ -716,7 +569,7 @@ getFinalObs(map<string, ObStateMap> tfOBMap) =>
         currentObStateMap = tfOBMap.get(tf).obStateMap
         
         if enableDebugLogs and tf == debugTf
-            log.info("=== Final OBs for " + tf + " ===")
+            log.info("=== Final OBs for {0} ===", tf)
         
         for i = 0 to array.size(currentObStateMap) - 1
             obs = array.get(currentObStateMap, i).arrOB
@@ -736,13 +589,14 @@ getFinalObs(map<string, ObStateMap> tfOBMap) =>
             
             for ob in obs
                 if enableDebugLogs and tf == debugTf
-                    logText = "Block @ " + str.tostring(ob.bottom, "#.##") + "-" + str.tostring(ob.top, "#.##") + " State:" + ob.state + " barIdx:" + str.tostring(ob.barIndex) + " FVG:" + str.tostring(ob.fvgCount)
-                    log.info(logText)
+                    log.info("    Block @ {0}-{1} State:{2} barIdx:{3} FVG:{4}", 
+                             str.tostring(ob.bottom, "#.##"), str.tostring(ob.top, "#.##"),
+                             ob.state, ob.barIndex, ob.fvgCount)
                 
-                // ✅ FIX #9: Skip invalid states
+                // Check if state is actually "Invalid" but wasn't filtered out
                 if ob.state == "Invalid"
                     if enableDebugLogs and tf == debugTf
-                        log.info("SKIP: Invalid state")
+                        log.info("      SKIP: Invalid state")
                     continue
                     
                 array.push(arrOB, ob)
@@ -750,7 +604,7 @@ getFinalObs(map<string, ObStateMap> tfOBMap) =>
                 for ob in obs
                     if ob.state != "Invalid"
                         if enableDebugLogs and tf == debugTf
-                            log.info("Adding to finalObs: " + stateName + " @ " + str.tostring(ob.bottom, "#.##"))
+                            log.info("    Adding to finalObs: {0} @ {1}", stateName, str.tostring(ob.bottom, "#.##"))
                         array.push(finalObs, ob)
 
     [finalObs, finalObStateMap]
@@ -765,6 +619,8 @@ sortOB(OB[] obs) =>
             key = array.get(obs, i)
             j = i - 1
             
+            // Move elements that are greater than key
+            // to one position ahead of their current position
             while j >= 0 and array.get(obs, j).bottom > key.bottom
                 array.set(obs, j + 1, array.get(obs, j))
                 j := j - 1
@@ -799,7 +655,6 @@ getOverlap(a_top, a_bottom, cur_open, cur_close) =>
     overlap = overlapRange/obRange
     overlap
 
-// ✅ FIX #13: Verified mitigation calculation
 getMitigation(ob_isPriceAbove, ob_top, ob_bottom, cur_top, cur_bottom) =>
     mitigation = 0.0
     if ob_isPriceAbove
@@ -807,8 +662,9 @@ getMitigation(ob_isPriceAbove, ob_top, ob_bottom, cur_top, cur_bottom) =>
     else
         mitigation := math.min(1.0, (cur_top - ob_bottom)/(ob_top - ob_bottom))
     mitigation
+    
 
-// ✅ FIX #4: Get wick mitigation percentage from OB - with accurate threshold application
+// Get wick mitigation percentage from OB
 getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, ob) =>
     if ob.barIndex + 2 >= bar_index0
         0.0
@@ -818,7 +674,7 @@ getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_inde
     else
         getMitigation(ob.isPriceAbove, ob.top, ob.bottom, high1, low1)
 
-// ✅ FIX #4: Get body mitigation percentage from OB - with accurate threshold application
+// Get body mitigation percentage from OB
 getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, ob) =>
     if ob.barIndex + 2 >= bar_index0 
         0.0
@@ -857,69 +713,57 @@ formatReinforcement(int count) =>
     else
         "(" + str.tostring(count) + "★★★)"
 
+// Add this function after the formatReinforcement function
 getDisplayStateName(string state) =>
     switch state
-        "H" => ""
-        "P" => "P"
-        "M" => "M"
-        "OB" => ""
-        "POB" => "POB"
-        "PBB" => "PBB"
-        => state
-
-// ✅ FIX #7: Check if price is near a level for alerts
-isPriceNearLevel(float levelTop, float levelBottom) =>
-    levelMid = (levelTop + levelBottom) / 2
-    distance = math.abs(close - levelMid)
-    distancePercent = (distance / close) * 100
-    distancePercent <= (alertDistance * 100)
-
-// ✅ FIX #7: Classify timeframe category for alerts
-getTimeframeCategory(string tf) =>
-    category = "LOW"
-    
-    if str.contains(tf, "D") or str.contains(tf, "W") or str.contains(tf, "M")
-        category := "HIGH"
-    else if isHourly(tf) and int(str.tonumber(tf)) >= 120
-        category := "MID"
-    
-    category
+        "H" => ""      // Hidden - display nothing
+        "P" => "P"     // Partial
+        "M" => "M"     // Mitigated
+        "OB" => ""     // Order Block - display nothing (only show timeframe)
+        "POB" => "POB" // Partial Order Block
+        "PBB" => "PBB" // Partial Breaker Block
+        => state       // Default case
 
 // =========================== //
 // === Detection Functions === //
 // =========================== //
 
-// ✅ FIX #1: Fixed OB to POB mitigation detection with proper invalidation check
+// === Functions For Detecting Mitigations === //
+
 detectMitigationToOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, string tf, ArrOB[] obStateMap) =>
     OB[] obs = obStateMap.get(OB_STATE).arrOB
     OB[] pobs = obStateMap.get(POB_STATE).arrOB
     OB[] newObs = array.new<OB>()
     
     if enableDebugLogs and tf == debugTf and array.size(obs) > 0
-        log.info("=== OB Check [" + tf + "] Bar:" + str.tostring(bar_index0) + " Count:" + str.tostring(array.size(obs)) + " ===")
-        log.info("  Candle data: H1=" + str.tostring(high1, "#.##") + " L1=" + str.tostring(low1, "#.##") + " O1=" + str.tostring(open1, "#.##") + " C1=" + str.tostring(close1, "#.##"))
+        log.info("=== OB Check [{0}] Bar:{1} Count:{2} ===", tf, bar_index0, array.size(obs))
+        log.info("  Candle data: H1={0} L1={1} O1={2} C1={3}", 
+                 str.tostring(high1, "#.##"), str.tostring(low1, "#.##"),
+                 str.tostring(open1, "#.##"), str.tostring(close1, "#.##"))
     
     for ob in obs
         if enableDebugLogs and tf == debugTf
-            logMsg = "Checking OB: barIdx=" + str.tostring(ob.barIndex) + " current=" + str.tostring(bar_index0) + " diff=" + str.tostring(bar_index0 - ob.barIndex)
-            log.info(logMsg)
-            logMsg2 = "  OB range: " + str.tostring(ob.bottom, "#.##") + " to " + str.tostring(ob.top, "#.##") + " bullish=" + str.tostring(ob.bullish) + " isPriceAbove=" + str.tostring(ob.isPriceAbove)
-            log.info(logMsg2)
-        
+            log.info("Checking OB: barIdx={0} current={1} diff={2}", 
+                     ob.barIndex, bar_index0, bar_index0 - ob.barIndex)
+            log.info("  OB range: {0} to {1} bullish={2} isPriceAbove={3}", 
+                     str.tostring(ob.bottom, "#.##"), str.tostring(ob.top, "#.##"),
+                     ob.bullish, ob.isPriceAbove)
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, ob)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, ob)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
         
+        // Only log if there's mitigation or state change
         if enableDebugLogs and tf == debugTf and (wickMitigation > 0 or bodyMitigation > 0)
-            log.info("OB @ " + str.tostring(ob.bottom, "#.##") + "-" + str.tostring(ob.top, "#.##"))
-            log.info("  W: " + str.tostring(wickMitigation * 100, "#.#") + "% B: " + str.tostring(bodyMitigation * 100, "#.#") + "% Max:" + str.tostring(maxMitigation * 100, "#.#") + "% T1:" + str.tostring(threshold1 * 100, "#") + "%")
+            log.info("OB @ {0}-{1}", str.tostring(ob.bottom, "#.##"), str.tostring(ob.top, "#.##"))
+            log.info("  W: {0}% B: {1}% T:{2}%", 
+                     str.tostring(wickMitigation * 100, "#.#"), 
+                     str.tostring(bodyMitigation * 100, "#.#"),
+                     str.tostring(threshold1 * 100, "#"))
         
-        // ✅ FIX #1: Check invalidation FIRST before state transitions
-        if maxMitigation > threshold1
+        if wickMitigation > threshold1 or bodyMitigation > threshold1
             ob.state := "Invalid"
             if enableDebugLogs and tf == debugTf
-                log.warning("  -> INVALIDATED (exceeded threshold1)")
-        else if maxMitigation > 0.0 and maxMitigation <= threshold1
+                log.warning("  -> INVALIDATED")
+        else if wickMitigation > 0.0 and wickMitigation <= threshold1
             ob.state := "POB"
             array.push(pobs, ob)
             if enableDebugLogs and tf == debugTf
@@ -931,22 +775,16 @@ detectMitigationToOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_i
     
     obStateMap.set(OB_STATE, ArrOB.new(arrOB = newObs))
 
-// ✅ FIX #1: Fixed POB to PHOB mitigation with proper invalidation ordering
 detectMitigationToPOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, string tf, ArrOB[] obStateMap) =>
     OB[] pobs = obStateMap.get(POB_STATE).arrOB
     OB[] newPobs = array.new<OB>()
-    
     for pob in pobs
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, pob)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, pob)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
-        
-        // ✅ FIX #1: Check invalidation threshold BEFORE allowing further transitions
-        if maxMitigation > threshold2
+        if wickMitigation > threshold2 or bodyMitigation > threshold2
             pob.state := "Invalid"
         else
             array.push(newPobs, pob)
-    
     obStateMap.set(POB_STATE, ArrOB.new(arrOB = newPobs))
 
 detectMitigationToHOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, string tf, ArrOB[] obStateMap) =>
@@ -955,22 +793,24 @@ detectMitigationToHOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_
     OB[] newHobs = array.new<OB>()
     
     if shouldLog(tf, bar_index0) and array.size(hobs) > 0
-        log.info("=== HOB Check [" + tf + "] Bar:" + str.tostring(bar_index0) + " ===")
-        log.info("  Using H1=" + str.tostring(high1, "#.#") + " L1=" + str.tostring(low1, "#.#"))
+        log.info("=== HOB Check [{0}] Bar:{1} ===", tf, bar_index0)
+        log.info("  Using H1={0} L1={1}", str.tostring(high1, "#.#"), str.tostring(low1, "#.#"))
     
     for hob in hobs
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, hob)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, hob)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
         
         if shouldLog(tf, bar_index0)
-            log.info("  HOB @ " + str.tostring(hob.bottom, "#.#") + "-" + str.tostring(hob.top, "#.#") + ": W:" + str.tostring(wickMitigation * 100, "#.#") + "% B:" + str.tostring(bodyMitigation * 100, "#.#") + "%")
+            log.info("  HOB @ {0}-{1}: W:{2}% B:{3}%", 
+                     str.tostring(hob.bottom, "#.#"), str.tostring(hob.top, "#.#"),
+                     str.tostring(wickMitigation * 100, "#.#"),
+                     str.tostring(bodyMitigation * 100, "#.#"))
         
-        if maxMitigation > threshold3
+        if wickMitigation > threshold3 or bodyMitigation > threshold3
             hob.state := "Invalid"
             if shouldLog(tf, bar_index0)
                 log.warning("    -> INVALIDATED")
-        else if maxMitigation > 0.0 and maxMitigation <= threshold3
+        else if wickMitigation > 0.0 and wickMitigation <= threshold3
             hob.state := "PBB"
             array.push(pbbs, hob)
         else
@@ -984,8 +824,7 @@ detectMitigationToMitigatedHOB(high0, high1, high2, low0, low1, low2, open1, clo
     for mitigatedHob in mitigatedHobs
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, mitigatedHob)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, mitigatedHob)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
-        if maxMitigation > threshold2
+        if wickMitigation > threshold2 or bodyMitigation > threshold2
             mitigatedHob.state := "Invalid"
         else
             array.push(newMitigatedHobs, mitigatedHob)
@@ -997,8 +836,7 @@ detectMitigationToPHOB(high0, high1, high2, low0, low1, low2, open1, close1, bar
     for phob in phobs
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, phob)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, phob)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
-        if maxMitigation > threshold2
+        if wickMitigation > threshold2 or bodyMitigation > threshold2
             phob.state := "Invalid"
         else
             array.push(newPhobs, phob)
@@ -1010,12 +848,12 @@ detectMitigationToPBB(high0, high1, high2, low0, low1, low2, open1, close1, bar_
     for pbb in pbbs
         wickMitigation = getWickMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, pbb)
         bodyMitigation = getBodyMitigation(high0, high2, low0, low2, open1, close1, bar_index0, pbb)
-        maxMitigation = math.max(wickMitigation, bodyMitigation)
-        if maxMitigation > threshold3
+        if wickMitigation > threshold3 or bodyMitigation > threshold3
             pbb.state := "Invalid"
         else
             array.push(newPbbs, pbb)
     obStateMap.set(PBB_STATE, ArrOB.new(arrOB = newPbbs))
+
 
 // Detect body and wick mitigation
 detectMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, string tf, ArrOB[] obStateMap) =>
@@ -1025,7 +863,6 @@ detectMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index
     detectMitigationToPBB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, tf, obStateMap)
     detectMitigationToHOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, tf, obStateMap)
     detectMitigationToOB(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, tf, obStateMap)
-
 // === Functions For Adding FVG === //
 
 addFVGToOB(ArrOB[] obStateMap, FVG fvg) =>
@@ -1086,7 +923,8 @@ addFVGToHOB(ArrOB[] obStateMap, FVG fvg) =>
             hob.fvgCount := hob.fvgCount + 1 
             hob.isPriceAbove := not hob.isPriceAbove 
             if enableDebugLogs and fvg.timeframe == debugTf
-                log.info("FVG->HOB " + str.tostring(hob.bottom, "#.##") + " Cnt:" + str.tostring(hob.fvgCount) + " isPriceAbove:" + str.tostring(hob.isPriceAbove))
+                log.info("FVG->HOB {0} Cnt:{1} isPriceAbove:{2}", 
+                         str.tostring(hob.bottom, "#.##"), hob.fvgCount, hob.isPriceAbove)
             array.push(newHobs, hob)
         else if percentageWithin >= threshold2
             hob.top := math.min(hob.top, fvg.top)
@@ -1095,7 +933,8 @@ addFVGToHOB(ArrOB[] obStateMap, FVG fvg) =>
             hob.isPriceAbove := not hob.isPriceAbove 
             hob.state := "P" 
             if enableDebugLogs and fvg.timeframe == debugTf
-                log.info("FVG->PHOB " + str.tostring(hob.bottom, "#.##") + " isPriceAbove:" + str.tostring(hob.isPriceAbove))
+                log.info("FVG->PHOB {0} isPriceAbove:{1}", 
+                         str.tostring(hob.bottom, "#.##"), hob.isPriceAbove)
             array.push(phobs, hob)
         else
             array.push(newHobs, hob)
@@ -1149,71 +988,56 @@ addFVG(ArrOB[] obStateMap, FVG fvg) =>
     addFVGToPOB(obStateMap, fvg)
     addFVGToOB(obStateMap, fvg)
 
-// ✅ FIX #10: Detect Fair Value Gaps with minimum size filter
+// Enhanced FVG Detection with Size Filter
 detectFVG(high0, high2, low0, low2, bar_index0, string tf) =>
-    // Return a typed FVG (or na) consistently to avoid mixed return-type branches
-    FVG result = na
-    if bar_index0 > 2
-        // Bearish FVG: tf_low[2] > tf_high[0]
+    var FVG fvg = na
+    
+    if bar_index0 > 2 and bar_index0 <= maxLookbackBars
+        // Calculate minimum required gap size
+        float minGapSize = close * minFvgSize
+        
+        // Weekend gap filtering
+        bool isValidTime = true
+        if filterWeekendGaps
+            isValidTime := dayofweek(time) != 1 or (dayofweek(time) == 1 and hour < 2)
+        
+        // Bearish FVG detection with filtering
         if low2 > high0
-            gapSize = low2 - high0
-            gapMid = (low2 + high0) / 2
-            gapSizePercent = (gapSize / gapMid) * 100
-            
-            // ✅ FIX #10: Check minimum size requirement
-            if gapSizePercent >= minFVGSizePercent
+            float gap = low2 - high0
+            if gap >= minGapSize and isValidTime
                 if enableDebugLogs and tf == debugTf
-                    log.info("NEW Bearish FVG @ {0}-{1} Size:{2}%", 
-                             str.tostring(high0, "#.##"), str.tostring(low2, "#.##"),
-                             str.tostring(gapSizePercent, "#.##"))
-                result := FVG.new(
-                     barIndex = bar_index0,
-                     top = low2,
-                     bottom = high0,
-                     direction = "bearish",
-                     timeframe = tf
-                 )
-            else
-                if enableDebugLogs and tf == debugTf
-                    log.info("SKIP Bearish FVG (too small): " + str.tostring(gapSizePercent, "#.##") + "% < " + str.tostring(minFVGSizePercent, "#.##") + "%")
-        // Bullish FVG: tf_high[2] < tf_low[0]
+                    log.info("NEW Bearish FVG @ {0}-{1} Size:{2}", 
+                         str.tostring(high0, "#.##"), str.tostring(low2, "#.##"),
+                         str.tostring(gap, "#.##"))
+                fvg := FVG.new(barIndex = bar_index0, top = low2, bottom = high0, direction = "bearish", timeframe = tf, size = gap, valid = true)
+        
+        // Bullish FVG detection with filtering
         else if high2 < low0
-            gapSize = low0 - high2
-            gapMid = (low0 + high2) / 2
-            gapSizePercent = (gapSize / gapMid) * 100
-            
-            // ✅ FIX #10: Check minimum size requirement
-            if gapSizePercent >= minFVGSizePercent
+            float gap = low0 - high2
+            if gap >= minGapSize and isValidTime
                 if enableDebugLogs and tf == debugTf
-                    log.info("NEW Bullish FVG @ {0}-{1} Size:{2}%", 
-                             str.tostring(high2, "#.##"), str.tostring(low0, "#.##"),
-                             str.tostring(gapSizePercent, "#.##"))
-                result := FVG.new(
-                     barIndex = bar_index0,
-                     top = low0,
-                     bottom = high2,
-                     direction = "bullish",
-                     timeframe = tf
-                 )
-            else
-                if enableDebugLogs and tf == debugTf
-                    log.info("SKIP Bullish FVG (too small): " + str.tostring(gapSizePercent, "#.##") + "% < " + str.tostring(minFVGSizePercent, "#.##") + "%")
-    result
-
+                    log.info("NEW Bullish FVG @ {0}-{1} Size:{2}", 
+                         str.tostring(high2, "#.##"), str.tostring(low0, "#.##"),
+                         str.tostring(gap, "#.##"))
+                fvg := FVG.new(barIndex = bar_index0, top = low0, bottom = high2, direction = "bullish", timeframe = tf, size = gap, valid = true)
+    fvg
 // Detect Order Blocks
 detectOBs(open0, open1, close0, close1, bar_index1, time1, string tf, ArrOB[] obStateMap) =>
+
     if bar_index1 > 0
         // Bearish OB: close1 > open1 AND close0 < open1 AND close0 < open0
         if close1 > open1 and open1 > close0 - (open0 - close0) * bbDeviationThreshold and close0 < open0
              and (close1 - open1) > 0.01 * bbMinimumSizePercentageThreshold * close0
              and close1 < open0 + (open0 - close0) * bbDeviationThreshold
+            // Get body boundaries
             [bodyTop, bodyBottom] = getBodyBoundaries(open1, close1)
             
+            // Create new bearish OB
             OB newOB = OB.new(
                  barIndex = bar_index1,
                  barTime = time1,
-                 top = bodyTop,
-                 bottom = bodyBottom,
+                 top = bodyTop,      // Upper body boundary
+                 bottom = bodyBottom,// Lower body boundary
                  bullish = false,
                  state = "OB",
                  fvgCount = 0,
@@ -1227,19 +1051,22 @@ detectOBs(open0, open1, close0, close1, bar_index1, time1, string tf, ArrOB[] ob
             if shouldLog(tf, bar_index1)
                 log.info("NEW Bearish OB @ {0}-{1}", str.tostring(bodyBottom, "#.##"), str.tostring(bodyTop, "#.##"))
 
+            // Add to OB state array
             array.push(array.get(obStateMap, OB_STATE).arrOB, newOB)
             
         // Bullish OB: close1 < open1 AND close0 > open1 AND close0 > open0
         if close1 < open1 and open1 < close0 + (close0 - open0) * bbDeviationThreshold and close0 > open0 
              and (open1 - close1) > 0.01 * bbMinimumSizePercentageThreshold * close0
              and close1 > open0 - (close0 - open0) * bbDeviationThreshold
+            // Get body boundaries
             [bodyTop, bodyBottom] = getBodyBoundaries(open1, close1)
             
+            // Create new bullish OB
             OB newOB = OB.new(
                  barIndex = bar_index1,
                  barTime = time1,
-                 top = bodyTop,
-                 bottom = bodyBottom,
+                 top = bodyTop,      // Upper body boundary
+                 bottom = bodyBottom,// Lower body boundary
                  bullish = true,
                  state = "OB",
                  fvgCount = 0,
@@ -1253,9 +1080,11 @@ detectOBs(open0, open1, close0, close1, bar_index1, time1, string tf, ArrOB[] ob
             if shouldLog(tf, bar_index1)
                 log.info("NEW Bullish OB @ {0}-{1}", str.tostring(bodyBottom, "#.##"), str.tostring(bodyTop, "#.##"))
 
+            // Add to OB state array
             array.push(array.get(obStateMap, OB_STATE).arrOB, newOB)
 
 getOBStateColor(string state, float obBottom, bool isBullish) =>
+    // Determine color based on direction
     if state == "H"
         if obBottom > close
             higherHOBColor
@@ -1284,6 +1113,7 @@ getOBStateColor(string state, float obBottom, bool isBullish) =>
     else
         color.gray      
 
+     
 // =============================== //     
 // === Visualization Functions === //
 // =============================== //
@@ -1293,11 +1123,11 @@ var label[] labels = array.new<label>()
 // Clear Drawings
 clearOBs(OB[] obs) =>
     if enableDebugLogs
-        log.info("Clearing " + str.tostring(array.size(obs)) + " OBs")
+        log.info("=== Clearing {0} OBs ===", array.size(obs))
     
     for ob in obs
         if enableDebugLogs and ob.tf == debugTf
-            log.info("Clearing " + ob.state + " @ " + str.tostring(ob.bottom, "#.##"))
+            log.info("Clearing {0} @ {1}", ob.state, str.tostring(ob.bottom, "#.##"))
         
         if not na(ob.display)
             box.delete(ob.display)
@@ -1309,36 +1139,46 @@ clearOBs(OB[] obs) =>
         label.delete(lbl)
     array.clear(labels)
 
-// ✅ FIX #3 & #9: Visualize OBs with equilibrium-only option and persistent display
+// Enhanced OB Visualization
 visualizeOBs(OB[] obs) =>
+    // Display OBs for each state
     var string lbl = ""
     var float currentTop = 0
     var float y = 0
+    var float chartRange = high - low  // Get chart range once for label positioning
     var obColor = color.green
     var tf = ""
-    var float chartRange = high - low
-
+    
     for ob in obs
+        if bar_index - ob.barIndex > maxLookbackBars
+            continue
+            
         obColor := getOBStateColor(ob.state, ob.bottom, ob.bullish)
         
+        // Get timeframe display format
         if map.contains(hourTF, ob.tf)
             tf := hourTF.get(ob.tf)
         else
             tf := ob.tf
         
+        // Calculate equilibrium price
+        float eqPrice = (ob.top + ob.bottom) / 2
+        
+        if equilibriumOnly
+            // Draw equilibrium line
+            color lineColor = ob.bullish ? equilibriumBullColor : equilibriumBearColor
+            if ob.fvgCount > 0
+                lineColor := color.new(lineColor, 30)  // More visible for reinforced levels
+                
+            ob.equilibriumLine := line.new(ob.barTime, eqPrice, time, eqPrice, color=lineColor, style=line.style_dashed, width=math.min(3, 1 + ob.fvgCount), extend=extend.right)
+        else
+            // Create standard box visualization
+
         if mergeLabels
             if ob.bottom > y + chartRange * labelOverlapThreshold
-                ob.lbl := label.new(
-                         x = time + timeframe.in_seconds(timeframe.main_period) * 20000,
-                         y = y,
-                         xloc = xloc.bar_time,
-                         text = lbl,
-                         color = color.black,
-                         textcolor = labelColor,
-                         style = label.style_none,
-                         size = labelSizeMap.get(str.tostring(labelSizeInput))
-                     )
+                ob.lbl := label.new(time + timeframe.in_seconds(timeframe.main_period) * 20000, y, text=lbl, xloc=xloc.bar_time, color=color.black, textcolor=labelColor, style=label.style_none, size=labelSizeMap.get(str.tostring(labelSizeInput)))
                 lbl := ""
+            // Append new text to end instead of beginning for proper order
             if lbl == ""
                 lbl :=  getDisplayStateName(ob.state) + tf + (ob.fvgCount > 0 ?  formatReinforcement(ob.fvgCount) : "")
             else
@@ -1347,232 +1187,164 @@ visualizeOBs(OB[] obs) =>
             currentTop := ob.bottom
             ob.lbl
         else
-            ob.lbl := label.new(
-                         x = time + timeframe.in_seconds(timeframe.main_period) * 20000,
-                         y = ob.bottom,
-                         xloc = xloc.bar_time,
-                         text =  getDisplayStateName(ob.state) + tf + (ob.fvgCount > 0 ?  formatReinforcement(ob.fvgCount) : ""),
-                         color = color.black,
-                         textcolor = labelColor,
-                         style = label.style_none,
-                         size = labelSizeMap.get(str.tostring(labelSizeInput))
-                     )
+            ob.lbl := label.new(time + timeframe.in_seconds(timeframe.main_period) * 20000, ob.bottom, text=getDisplayStateName(ob.state) + tf + (ob.fvgCount > 0 ? formatReinforcement(ob.fvgCount) : ""), xloc=xloc.bar_time, color=color.black, textcolor=labelColor, style=label.style_none, size=labelSizeMap.get(str.tostring(labelSizeInput)))
 
-        // ✅ FIX #3: Show equilibrium line only OR full box
-        // ✅ FIX #9: Use extend.right for persistent visibility across timeframes
-        if showEquilibriumOnly
-            // Show only equilibrium line for ALL levels
+        // Create box or equilibrium line based on state and settings
+        if ob.state == "OB" and showOBAsEquilibrium
+            // Calculate equilibrium (midpoint) of the OB
             float equilibrium = (ob.top + ob.bottom) / 2
+            
+            // Get the appropriate line color based on OB direction
             color lineColor = ob.bullish ? bullishOBLineColor : bearishOBLineColor
             
-            ob.equilibriumLine := line.new(
-                         x1 = ob.barTime,
-                         y1 = equilibrium,
-                         x2 = time,
-                         y2 = equilibrium,
-                         xloc = xloc.bar_time,
-                         extend = extend.right,
-                         color = lineColor,
-                         style = lineStyleMap.get(str.tostring(lineStyleInput)),
-                         width = obEquilibriumLineWidth
-                     )
-        else if ob.state == "OB" and showOBAsEquilibrium
-            // Show equilibrium line only for OB state
-            float equilibrium = (ob.top + ob.bottom) / 2
-            color lineColor = ob.bullish ? bullishOBLineColor : bearishOBLineColor
-            
-            ob.equilibriumLine := line.new(
-                         x1 = ob.barTime,
-                         y1 = equilibrium,
-                         x2 = time,
-                         y2 = equilibrium,
-                         xloc = xloc.bar_time,
-                         extend = extend.right,
-                         color = lineColor,
-                         style = lineStyleMap.get(str.tostring(lineStyleInput)),
-                         width = obEquilibriumLineWidth
-                     )
+            // Create equilibrium line with customizable settings
+            ob.equilibriumLine := line.new(ob.barTime, equilibrium, time, equilibrium, xloc=xloc.bar_time, extend=extend.right, color=lineColor, style=lineStyleMap.get(str.tostring(lineStyleInput)), width=obEquilibriumLineWidth)
         else
-            // Show full box
-            ob.display := box.new(
-                         left = ob.barTime,
-                         right = time,
-                         top = ob.top,
-                         bottom = ob.bottom,
-                         border_color = showBoxBorder? color.new(obColor, 50): obColor,
-                         bgcolor = obColor,
-                         border_width = showBoxBorder? 1: 0,
-                         xloc = xloc.bar_time,
-                         extend = extend.right
-                     )
+            // Create box for all other states or when equilibrium mode is off
+            ob.display := box.new(ob.barTime, ob.top, time, ob.bottom, border_color=showBoxBorder ? color.new(obColor, 50) : obColor, bgcolor=obColor, border_width=showBoxBorder ? 1 : 0, xloc=xloc.bar_time, extend=extend.right)
+        
 
     if mergeLabels
-        lastLabel = label.new(
-                         x = time + timeframe.in_seconds(timeframe.main_period) * 20000,
-                         y = currentTop,
-                         xloc = xloc.bar_time,
-                         text = lbl,
-                         color = color.black,
-                         textcolor = labelColor,
-                         style = label.style_none,
-                         size = labelSizeMap.get(str.tostring(labelSizeInput))
-                     )
+        lastLabel = label.new(time + timeframe.in_seconds(timeframe.main_period) * 20000, currentTop, text=lbl, xloc=xloc.bar_time, color=color.black, textcolor=labelColor, style=label.style_none, size=labelSizeMap.get(str.tostring(labelSizeInput)))
         array.push(labels, lastLabel)
-
-// ✅ FIX #7: Generate alerts when price approaches key levels
-generateAlerts(OB[] obs) =>
-    if enableAlerts
-        for ob in obs
-            if ob.state != "Invalid" and isPriceNearLevel(ob.top, ob.bottom)
-                tfCategory = getTimeframeCategory(ob.tf)
-                
-                shouldAlert = false
-                if tfCategory == "HIGH" and alertOnHighTF
-                    shouldAlert := true
-                else if tfCategory == "MID" and alertOnMidTF
-                    shouldAlert := true
-                else if tfCategory == "LOW" and alertOnLowTF
-                    shouldAlert := true
-                
-                if shouldAlert
-                    equilibrium = (ob.top + ob.bottom) / 2
-                    direction = ob.bullish ? "Bullish" : "Bearish"
-                    alertMessage = "🔔 Price near " + ob.state + " [" + ob.tf + "] " + 
-                                 direction + " @ " + str.tostring(equilibrium, "#.##")
-                    alert(alertMessage, alert.freq_once_per_bar)
 
 // =========================================== //
 // === Function for Processing each Candle === //
 // =========================================== //
 
-// ✅ FIX #12: Generalized processOneCandle function for all timeframes
-processOneCandle(map<string, ObStateMap> tfOBMap, string tf, float high0, float high1, float high2, float low0, float low1, float low2, float open0, float open1, float close0, float close1, int bar_index0, int bar_index1, int time1) =>
-    float _r = float(na)
-    
-    if isInAnalysisRange()
-        if shouldLog(tf, bar_index0)
-            log.info(">>> processOneCandle [{0}] @ bar:{1}", tf, bar_index0)
-            log.info("  H0/H1/H2: {0}/{1}/{2}", str.tostring(high0, "#.#"), str.tostring(high1, "#.#"), str.tostring(high2, "#.#"))
-            log.info("  L0/L1/L2: {0}/{1}/{2}", str.tostring(low0, "#.#"), str.tostring(low1, "#.#"), str.tostring(low2, "#.#"))
-        
-        currentObStateMap = tfOBMap.get(tf).obStateMap
-        
-        detectOBs(open0, open1, close0, close1, bar_index1, time1, tf, currentObStateMap)
-        var FVG fvg = na
-        fvg := detectFVG(high0, high2, low0, low2, bar_index0, tf)
-        detectMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, tf, currentObStateMap)
-        if not na(fvg)
-            addFVG(currentObStateMap, fvg)
-        _r := close
-    _r
-    
 
-// ✅ FIX #2: Fixed 8D++ anomaly by detecting new candles properly
-processHighTfsFromOneDayCandle(string tf, map<string, ObStateMap> tfOBMap, float cur_open0, float cur_high0, float cur_low0, float cur_close0, int cur_bar_index0, int cur_time0) =>
-    float _r = float(na)
+// Process one candle
+processOneCandle(map<string, ObStateMap> tfOBMap, string tf, float high0, float high1, float high2, float low0, float low1, float low2, float open0, float open1, float close0, float close1, int bar_index0, int bar_index1, int time1) =>
+    if shouldLog(tf, bar_index0)
+        log.info(">>> processOneCandle [{0}] @ bar:{1}", tf, bar_index0)
+        log.info("  H0/H1/H2: {0}/{1}/{2}", str.tostring(high0, "#.#"), str.tostring(high1, "#.#"), str.tostring(high2, "#.#"))
+        log.info("  L0/L1/L2: {0}/{1}/{2}", str.tostring(low0, "#.#"), str.tostring(low1, "#.#"), str.tostring(low2, "#.#"))
+    
+    currentObStateMap = tfOBMap.get(tf).obStateMap
+    
+    detectOBs(open0, open1, close0, close1, bar_index1, time1, tf, currentObStateMap)
+    var FVG fvg = na
+    fvg := detectFVG(high0, high2, low0, low2, bar_index0, tf)
+    detectMitigation(high0, high1, high2, low0, low1, low2, open1, close1, bar_index0, tf, currentObStateMap)
+    if not na(fvg)
+        addFVG(currentObStateMap, fvg)
+
+processHighTfsFromOneDayCandle(tf, tfOBMap, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0) =>
+    // Get day count
     dayCount = timeframe.in_seconds(tf) / timeframe.in_seconds("1D")
+    // Get the current candle data
     [candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0, count0] = getRunningCandleData(tf)
-    _r := cur_close0
-    _r
-    
     if enableDebugLogs and tf == debugTf
-        log.info("processHighTfsFromOneDayCandle - TF=" + tf + " dayCount=" + str.tostring(dayCount) + " count0=" + str.tostring(count0) + " dow=" + str.tostring(dayofweek(cur_time0)))
-    
-    // ✅ FIX #2: Only complete candle on Monday (dow=2) when count matches expected days
-    // This prevents weekend gap issues that caused nonsense levels on 8D+
-    shouldProcessCandle = dayofweek(cur_time0) == 2 and (count0 == dayCount or count0 < 7) and not na(candleClose0)
-    
-    if shouldProcessCandle
+        log.info("processHighTfsFromOneDayCandle - TF={0} dayCount={1} count0={2} dow={3}", 
+                 tf, dayCount, count0, dayofweek(cur_time0))
+    if dayofweek(cur_time0) == 2 and (count0 == dayCount or count0 < 7)
         if enableDebugLogs and tf == debugTf
-            log.info("Candle complete (dow=2, count matches)")
-            log.info("candleBarIndex0 from running=" + str.tostring(candleBarIndex0))
-            log.info("tfBarIndex before=" + str.tostring(tfBarIndex.get(tf)))
-        
-        setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
-        [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
-        
-        if enableDebugLogs and tf == debugTf
-            log.info("Processing candle: bar_index0=" + str.tostring(bar_index0) + " bar_index1=" + str.tostring(bar_index1))
-        
-        processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
-        resetRunningCandleData(tf)
-        tfBarIndex.remove(tf)
-        tfBarIndex.put(tf, candleBarIndex0 + 1)
-        
-        if enableDebugLogs and tf == debugTf
-            log.info("tfBarIndex after=" + str.tostring(tfBarIndex.get(tf)))
-    
+            log.info("  ✓ Candle complete (dow=2, count matches)")
+        // Get data for the current timeframe
+        if not na(candleClose0)
+            if enableDebugLogs and tf == debugTf
+                log.info("  candleBarIndex0 from running={0}", candleBarIndex0)
+                log.info("  tfBarIndex before={0}", tfBarIndex.get(tf))
+            setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
+            [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
+            if enableDebugLogs and tf == debugTf
+                log.info("  Processing candle: bar_index0={0} bar_index1={1}", bar_index0, bar_index1)
+            processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+            resetRunningCandleData(tf)
+            tfBarIndex.remove(tf)
+            tfBarIndex.put(tf, candleBarIndex0 + 1)
+            if enableDebugLogs and tf == debugTf
+                log.info("  tfBarIndex after={0}", tfBarIndex.get(tf))
     setRunningCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
 
-// ✅ FIX #12: Generalized higher timeframe processing
 processOneCandleForHighTF(map<string, ObStateMap> tfOBMap) =>
+    
+    // Loop through each timeframe
     for tf in tfOBMap.keys()
-        shouldSkip = isHourly(tf) and timeframe.in_seconds() < timeframe.in_seconds("1D")
         
-        if not shouldSkip
-            // ✅ FIX #2: Special handling for weekly timeframes to prevent anomalies
-            if str.endswith(tf, "W") and timeframe.in_seconds("13D") >= timeframe.in_seconds() and timeframe.in_seconds("7D") < timeframe.in_seconds()
-                [cur_open0Arr, cur_high0Arr, cur_low0Arr, cur_close0Arr, cur_bar_index0Arr, cur_time0Arr] = 
-                 request.security_lower_tf(syminfo.tickerid, "1D", [open[0], high[0], low[0], close[0], bar_index[0], time[0]], ignore_invalid_timeframe = true)
-                len = array.size(cur_open0Arr)
-                
-                if len > 0
-                    for i = 0 to len - 1
-                        [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = 
-                             getData(cur_open0Arr, cur_high0Arr, cur_low0Arr, cur_close0Arr, cur_bar_index0Arr, cur_time0Arr, i)
-                        if not na(cur_close0)
-                            processHighTfsFromOneDayCandle(tf, tfOBMap, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
-            else if timeframe.in_seconds(tf) >= timeframe.in_seconds()
-                if tf == timeframe.period
-                    processOneCandle(tfOBMap, tf, high[0], high[1], high[2], low[0], low[1], low[2], open[0], open[1], close[0], close[1], bar_index[0], bar_index[1], time[1])
-                else
-                    // ✅ FIX #9: Use gaps=barmerge.gaps_on for proper HTF data
-                    [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = request.security(syminfo.tickerid, tf, [open[0], high[0], low[0], close[0], bar_index[0], time[0]], gaps = barmerge.gaps_on)
-                    
-                    if shouldLog(tf, cur_bar_index0)
-                        log.info("request.security: O={0} H={1} L={2} C={3} barIdx={4}", str.tostring(cur_open0, "#.#"), str.tostring(cur_high0, "#.#"), str.tostring(cur_low0, "#.#"), str.tostring(cur_close0, "#.#"), cur_bar_index0)
-                    
-                    if not na(cur_close0)
-                        setCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
-                        [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
-                        
-                        processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+        if isHourly(tf) and timeframe.in_seconds() < timeframe.in_seconds("1D")
+            continue
+        // Request security data for the specified timeframe
+        if str.endswith(tf, "W") and timeframe.in_seconds("13D") >= timeframe.in_seconds() and timeframe.in_seconds("7D") < timeframe.in_seconds()
+            
+            [cur_open0Arr, cur_high0Arr, cur_low0Arr, cur_close0Arr, cur_bar_index0Arr, cur_time0Arr] = 
+             request.security_lower_tf(syminfo.tickerid, "1D", [open[0], high[0], low[0], close[0], bar_index[0], time[0]], ignore_invalid_timeframe = true)
+            len = array.size(cur_open0Arr)
+            
+            if len > 0
+                for i = 0 to len - 1
+                    [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = 
+                         getData(cur_open0Arr, cur_high0Arr, cur_low0Arr, cur_close0Arr, cur_bar_index0Arr, cur_time0Arr, i)
+                    if na(cur_close0)
+                        continue
+                    processHighTfsFromOneDayCandle(tf, tfOBMap, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
+            0
+        else if timeframe.in_seconds(tf) >= timeframe.in_seconds()
+            
+            // Special case: if TF equals chart TF, use chart data directly
+            if tf == timeframe.period
+                processOneCandle(tfOBMap, tf, high[0], high[1], high[2], low[0], low[1], low[2], open[0], open[1], close[0], close[1], bar_index[0], bar_index[1], time[1])
             else
-                [high0Arr, high1Arr, high2Arr, low0Arr, low1Arr, low2Arr, open0Arr, open1Arr, close0Arr, close1Arr, bar_index0Arr, bar_index1Arr, time1Arr] = 
-                     request.security_lower_tf(syminfo.tickerid, tf, [high[0], high[1], high[2], low[0], low[1], low[2], open[0], open[1], close[0], close[1], bar_index[0], bar_index[1], time[1]], ignore_invalid_timeframe = true)
+                // Get data for the current timeframe - use [0] to get the last complete bar
+                [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = request.security(syminfo.tickerid, tf, [open[0], high[0], low[0], close[0], bar_index[0], time[0]], gaps = barmerge.gaps_on)
                 
-                if not na(high0Arr)
-                    len = array.size(high0Arr)
-                    
-                    if len > 0
-                        for i = 0 to len - 1
-                            [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = 
-                                 getData(high0Arr, high1Arr, high2Arr, low0Arr, low1Arr, low2Arr, open0Arr, open1Arr, close0Arr, close1Arr, bar_index0Arr, bar_index1Arr, time1Arr, i)
-                            if not na(high2)
-                                processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+                if shouldLog(tf, cur_bar_index0)
+                    log.info("request.security: O={0} H={1} L={2} C={3} barIdx={4}",
+                             str.tostring(cur_open0, "#.#"), str.tostring(cur_high0, "#.#"),
+                             str.tostring(cur_low0, "#.#"), str.tostring(cur_close0, "#.#"),
+                             cur_bar_index0)
+                
+                if na(cur_close0)
+                    continue
+                
+                setCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
+                [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
+                
+                processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+            0
+        else
+            
+            [high0Arr, high1Arr, high2Arr, low0Arr, low1Arr, low2Arr, open0Arr, open1Arr, close0Arr, close1Arr, bar_index0Arr, bar_index1Arr, time1Arr] = 
+                 request.security_lower_tf(syminfo.tickerid, tf, [high[0], high[1], high[2], low[0], low[1], low[2], open[0], open[1], close[0], close[1], bar_index[0], bar_index[1], time[1]], ignore_invalid_timeframe = true)
+            
+            if na(high0Arr)
+                continue
+                     
+            len = array.size(high0Arr)
+            
+            if len > 0
+                for i = 0 to len - 1
+                    [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = 
+                         getData(high0Arr, high1Arr, high2Arr, low0Arr, low1Arr, low2Arr, open0Arr, open1Arr, close0Arr, close1Arr, bar_index0Arr, bar_index1Arr, time1Arr, i)
+                    if na(high2)
+                        continue
+                    processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)  
+            0
 
 // Process Mid Timeframes for a Single one Hour Candle
 processMidTfsFromOneHourCandle(map<string, ObStateMap> tfOBMap, float cur_open0, float cur_high0, float cur_low0, float cur_close0, int cur_bar_index0, int cur_time0) =>
-    float _r = float(na)
+    // Loop through each timeframe
     for tf in tfOBMap.keys()
-        if isHourly(tf)
-            _r := cur_close0
-    _r
-            i = int(str.tonumber(tf)/60)
-            startTimes = tfStartTimesMap.get(tf).startTimes
-            if map.contains(startTimes, str.format_time(cur_time0, "HH:mm", "UTC"))
-                [candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0, count0] = getRunningCandleData(tf)
-                if not na(candleClose0)
-                    setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
-                    [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
-                    processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
-                    resetRunningCandleData(tf)
-                    tfBarIndex.remove(tf)
-                    tfBarIndex.put(tf, candleBarIndex0 + 1)
-            setRunningCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
+        if not isHourly(tf)
+            continue
+        i = int(str.tonumber(tf)/60)
+        startTimes = tfStartTimesMap.get(tf).startTimes
+        if map.contains(startTimes, str.format_time(cur_time0, "HH:mm", "UTC"))
+            // Get data for the current timeframe
+            [candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0, count0] = getRunningCandleData(tf)
+            if na(candleClose0)
+                continue
+            setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
+            [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
+            processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+            resetRunningCandleData(tf)
+            tfBarIndex.remove(tf)
+            tfBarIndex.put(tf, candleBarIndex0 + 1)
+        setRunningCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
 
 // Process one candle for mid timeframe
 processOneCandleForHourlyTF(map<string, ObStateMap> tfOBMap) =>
+    // Get the data for the 1H timeframe
     hour_tf = "60"
     if timeframe.in_seconds(hour_tf) >= timeframe.in_seconds(timeframe.period)
         [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = request.security(syminfo.tickerid, hour_tf, [open[0], high[0], low[0], close[0], bar_index[0], time[0]], gaps = barmerge.gaps_on)
@@ -1592,26 +1364,26 @@ processOneCandleForHourlyTF(map<string, ObStateMap> tfOBMap) =>
 
 // Process small timeframes for a single one minute candle
 processSmallFrequencyTfsFromOneMinuteCandle(map<string, ObStateMap> tfOBMap, float cur_open0, float cur_high0, float cur_low0, float cur_close0, int cur_bar_index0, int cur_time0) =>
-    float _r = float(na)
-    var int minutes = 0
+    // Loop through each timeframe
     for tf in tfOBMap.keys()
-        minutes := int(str.tonumber(tf))
-        _r := cur_close0
-    _r
+        i = int(str.tonumber(tf))
         startTimes = tfStartTimesMap.get(tf).startTimes
         if map.contains(startTimes, str.format_time(cur_time0, "HH:mm", "UTC"))
+            // Get data for the current timeframe
             [candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0, count0] = getRunningCandleData(tf)
-            if not na(candleClose0)
-                setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
-                [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
-                processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
-                resetRunningCandleData(tf)
-                tfBarIndex.remove(tf)
-                tfBarIndex.put(tf, candleBarIndex0 + 1)
+            if na(candleClose0)
+                continue
+            setCandleData(tf, candleOpen0, candleHigh0, candleLow0, candleClose0, candleBarIndex0, candleTime0)
+            [high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1] = getCandleData(tf)
+            processOneCandle(tfOBMap, tf, high0, high1, high2, low0, low1, low2, open0, open1, close0, close1, bar_index0, bar_index1, time1)
+            resetRunningCandleData(tf)
+            tfBarIndex.remove(tf)
+            tfBarIndex.put(tf, candleBarIndex0 + 1)
         setRunningCandleData(tf, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0 + 1 , cur_time0)
 
 // Process one candle for small timeframe
 processOneCandleForSmallTF(map<string, ObStateMap> tfOBMap) =>
+    // Get the data for the 1 Minute timeframe
     if timeframe.in_seconds("1") >= timeframe.in_seconds(timeframe.period)
         [cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0] = request.security(syminfo.tickerid, "1", [open[0], high[0], low[0], close[0], bar_index[0], time[0]], gaps = barmerge.gaps_on)
         if not na(cur_close0)
@@ -1628,276 +1400,104 @@ processOneCandleForSmallTF(map<string, ObStateMap> tfOBMap) =>
                     continue
                 processSmallFrequencyTfsFromOneMinuteCandle(tfOBMap, cur_open0, cur_high0, cur_low0, cur_close0, cur_bar_index0, cur_time0)
                 
-// Main processing function that ensures all required functions are called each calculation
-processAllTimeframes() =>
-    float _r = float(na)
-    
-    // Always process current timeframe
-    _r := processOneCandle(tfOBMap, timeframe.period, high[0], high[1], high[2], 
-         low[0], low[1], low[2], open[0], open[1], close[0], close[1], 
-         bar_index[0], bar_index[1], time[1])
-    
-    // Process higher timeframes
-    _r := processHighTfsFromOneDayCandle(timeframe.period, tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    // Process mid timeframes
-    _r := processMidTfsFromOneHourCandle(tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    // Process small timeframes
-    _r := processSmallFrequencyTfsFromOneMinuteCandle(tfOBMap,
-         open[0], high[0], low[0], close[0], bar_index[0], time[0])
-    
-    _r
-
-// Call the main processing function on every calculation
-var float _ = processAllTimeframes()
-
+                
 // ====================== //
 // === Main Execution === //
 // ====================== //
 
 if enableDebugLogs and barstate.islast
     log.info("=== MAIN EXECUTION ===")
-    log.info("Selected TF Group: " + str.tostring(selectedTfGroup))
-    log.info("Chart TF: " + timeframe.period)
+    log.info("Selected TF Group: {0}", str.tostring(selectedTfGroup))
+    log.info("Chart TF: {0}", timeframe.period)
 
-// Execute based on selected timeframe group
-selectedGroup = str.tostring(selectedTfGroup)
-
-if selectedGroup == str.tostring(tfGroups.h)
-    if enableDebugLogs and barstate.islast
-        log.info("Executing: HIGH TF mode")
-    processOneCandleForHighTF(tfOBMap)
-    if timeframe.in_seconds() < timeframe.in_seconds("1D")
+switch str.tostring(selectedTfGroup)
+    str.tostring(tfGroups.h) =>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: HIGH TF mode")
+        processOneCandleForHighTF(tfOBMap)
+        if timeframe.in_seconds() < timeframe.in_seconds("1D")
+            processOneCandleForHourlyTF(tfOBMap)
+    str.tostring(tfGroups.l) =>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: LOW TF mode")
+        processOneCandleForSmallTF(tfOBMap)
+    str.tostring(tfGroups.cur)=>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: CURRENT TF mode")
+        processOneCandle(tfOBMap, timeframe.main_period, high[0], high[1], high[2], low[0], low[1], low[2], open[0], open[1], close[0], close[1], bar_index[0], bar_index[1], time[1])
+    str.tostring(tfGroups.m) =>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: MID TF mode")
         processOneCandleForHourlyTF(tfOBMap)
-
-if selectedGroup == str.tostring(tfGroups.l)
-    if enableDebugLogs and barstate.islast
-        log.info("Executing: LOW TF mode")
-    processOneCandleForSmallTF(tfOBMap)
-
-if selectedGroup == str.tostring(tfGroups.cur)
-    if enableDebugLogs and barstate.islast
-        log.info("Executing: CURRENT TF mode")
-
-if selectedGroup == str.tostring(tfGroups.m)
-    if enableDebugLogs and barstate.islast
-        log.info("Executing: MID TF mode")
-    processOneCandleForHourlyTF(tfOBMap)
-
-if selectedGroup == str.tostring(tfGroups.s) or selectedGroup == str.tostring(tfGroups.xs)
-    if enableDebugLogs and barstate.islast
-        log.info("Executing: " + (selectedGroup == str.tostring(tfGroups.s) ? "SMALL" : "XS") + " TF mode")
-    processOneCandleForSmallTF(tfOBMap)
-
-// No dummy calls needed - processAllTimeframes() is called on every calculation
+    str.tostring(tfGroups.s) =>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: SMALL TF mode")
+        processOneCandleForSmallTF(tfOBMap)
+    str.tostring(tfGroups.xs)=>
+        if enableDebugLogs and barstate.islast
+            log.info("Executing: XS TF mode")
+        processOneCandleForSmallTF(tfOBMap)
 
 var OB[] prevObs = na
 if barstate.islast
     if enableDebugLogs
         log.info("=== FINAL RENDER START ===")
-        log.info("Bar time: " + str.format_time(time, "yyyy-MM-dd HH:mm"))
+        log.info("Bar time: {0}", str.format_time(time, "yyyy-MM-dd HH:mm"))
     
     [finalObs, finalObStateMap] = getFinalObs(tfOBMap)
     
     if enableDebugLogs
-        log.info("Total OBs to display: " + str.tostring(array.size(finalObs)))
+        log.info("Total OBs to display: {0}", array.size(finalObs))
+        // Log 2D specific info
         for ob in finalObs
             if ob.tf == debugTf
-                logText = "Display: " + ob.state + " " + debugTf + " @ " + str.tostring(ob.bottom, "#.##") + "-" + str.tostring(ob.top, "#.##") + " FVG:" + str.tostring(ob.fvgCount) + " isPriceAbove:" + str.tostring(ob.isPriceAbove)
-                log.info(logText)
+                log.info("  Display: {0} {1} @ {2}-{3} FVG:{4} isPriceAbove:{5}", 
+                         ob.state, debugTf,
+                         str.tostring(ob.bottom, "#.##"), str.tostring(ob.top, "#.##"),
+                         ob.fvgCount, ob.isPriceAbove)
     
     if not na(prevObs)
         clearOBs(prevObs)
-    
     finalObs := sortOB(finalObs)
     visualizeOBs(finalObs)
-    
-    // ✅ FIX #7: Generate alerts
-    generateAlerts(finalObs)
-    
     prevObs := finalObs
 
-// ============================================================================
-// INFO PANEL - Display Current Settings
-// ============================================================================
 
-var table infoTable = table.new(position.top_right, 2, 12, bgcolor=color.new(color.black, 85), border_width=2, border_color=color.new(color.gray, 50))
-
-if barstate.islast
-    table.cell(infoTable, 0, 0, "LiquidSight Pro", text_color=color.white, text_size=size.normal, bgcolor=color.new(color.blue, 70))
-    table.cell(infoTable, 1, 0, "v6.0", text_color=color.yellow, text_size=size.small, bgcolor=color.new(color.blue, 70))
-    
-    // Count OBs by state
-    obCount = 0
-    pobCount = 0
-    hobCount = 0
-    phobCount = 0
-    mhobCount = 0
-    pbbCount = 0
-    
-    [finalObs, finalObStateMap] = getFinalObs(tfOBMap)
-    for ob in finalObs
-        if ob.state == "OB"
-            obCount := obCount + 1
-        else if ob.state == "POB"
-            pobCount := pobCount + 1
-        else if ob.state == "H"
-            hobCount := hobCount + 1
-        else if ob.state == "P"
-            phobCount := phobCount + 1
-        else if ob.state == "M"
-            mhobCount := mhobCount + 1
-        else if ob.state == "PBB"
-            pbbCount := pbbCount + 1
-    
-    table.cell(infoTable, 0, 1, "Total Levels:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 1, str.tostring(array.size(finalObs)), text_color=color.aqua, text_size=size.small)
-    
-    table.cell(infoTable, 0, 2, "OB/POB:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 2, str.tostring(obCount) + "/" + str.tostring(pobCount), text_color=color.lime, text_size=size.small)
-    
-    table.cell(infoTable, 0, 3, "HOB/PHOB:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 3, str.tostring(hobCount) + "/" + str.tostring(phobCount), text_color=color.orange, text_size=size.small)
-    
-    table.cell(infoTable, 0, 4, "MHOB/PBB:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 4, str.tostring(mhobCount) + "/" + str.tostring(pbbCount), text_color=color.fuchsia, text_size=size.small)
-    
-    // Display thresholds as percentages (FIX #5)
-    table.cell(infoTable, 0, 5, "OB Threshold:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 5, str.tostring(threshold1Input) + "%", text_color=color.yellow, text_size=size.small)
-    
-    table.cell(infoTable, 0, 6, "POB Threshold:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 6, str.tostring(threshold2Input) + "%", text_color=color.orange, text_size=size.small)
-    
-    table.cell(infoTable, 0, 7, "Invalid Threshold:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 7, str.tostring(threshold3Input) + "%", text_color=color.red, text_size=size.small)
-    
-    table.cell(infoTable, 0, 8, "Min FVG Size:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 8, str.tostring(minFVGSizePercent) + "%", text_color=color.green, text_size=size.small)
-    
-    table.cell(infoTable, 0, 9, "Alerts:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 9, enableAlerts ? "ON" : "OFF", text_color=enableAlerts ? color.lime : color.gray, text_size=size.small)
-    
-    table.cell(infoTable, 0, 10, "Equilibrium Only:", text_color=color.white, text_size=size.small)
-    table.cell(infoTable, 1, 10, showEquilibriumOnly ? "ON" : "OFF", text_color=showEquilibriumOnly ? color.lime : color.gray, text_size=size.small)
-    
-    table.cell(infoTable, 0, 11, "Analysis Range:", text_color=color.white, text_size=size.small)
-    rangeText = useDateRange ? "Date Range" : (useLookback ? str.tostring(lookbackBars) + " bars" : "All History")
-    table.cell(infoTable, 1, 11, rangeText, text_color=color.aqua, text_size=size.small)
-
-// ============================================================================
-// UPGRADE NOTES & CHANGELOG
-// ============================================================================
-// 
-// VERSION 6.0 - COMPREHENSIVE UPGRADE (All 13 Fixes Implemented)
-// ================================================================
-//
-// ✅ FIX #1: POB/PHOB Invalidation Logic
-//    - Fixed detectMitigationToOB() to check invalidation BEFORE state transitions
-//    - Fixed detectMitigationToPOB() with proper threshold ordering
-//    - Now uses maxMitigation = max(wickMitigation, bodyMitigation)
-//    - Invalidation threshold checked first to prevent incorrect POB/PHOB creation
-//
-// ✅ FIX #2: 8D++ Timeframe Display Anomaly
-//    - Fixed processHighTfsFromOneDayCandle() to only complete on Monday (dow=2)
-//    - Prevents weekend/holiday gap issues that caused nonsense levels
-//    - Added proper candle completion logic for multi-day timeframes
-//
-// ✅ FIX #3: Equilibrium-Only Display Option
-//    - Added showEquilibriumOnly toggle in GENERAL SETTINGS
-//    - Modified visualizeOBs() to show only midpoint lines when enabled
-//    - Works for ALL order block states (OB, POB, HOB, PHOB, etc.)
-//
-// ✅ FIX #4: Threshold Settings Accuracy
-//    - All thresholds now properly converted from percentage to decimal
-//    - getWickMitigation() and getBodyMitigation() use correct conversions
-//    - Verified mitigation calculations throughout
-//
-// ✅ FIX #5: Threshold Display Format
-//    - Changed all threshold inputs to show as percentages (50% vs 0.50)
-//    - Info panel displays thresholds with % symbol
-//    - Internal calculations still use decimal values
-//
-// ✅ FIX #6: High Timeframe Settings Reorganization
-//    - Replaced text input with individual checkboxes
-//    - Daily: 1D-14D (expanded from 1D-9D)
-//    - Weekly: 1W-12W (individual controls)
-//    - Monthly: 1M-12M (individual controls)
-//    - Each timeframe has its own enable/disable toggle
-//
-// ✅ FIX #7: Alert System Implementation
-//    - Added comprehensive alert settings group
-//    - Alerts trigger when price within X% of key levels
-//    - Separate toggles for High TF, Mid TF, Low TF alerts
-//    - Alert messages include state, timeframe, direction, price
-//    - Uses alert.freq_once_per_bar to prevent spam
-//
-// ✅ FIX #8: Period Scanning Enhancements
-//    - Added date range selector (start/end dates)
-//    - Added lookback candles option (10-5000 bars)
-//    - Implemented isInAnalysisRange() filter function
-//    - Both options work independently or together
-//
-// ✅ FIX #9: Timeframe-Dependent Level Visibility
-//    - All boxes and lines now use extend.right for persistence
-//    - Levels remain visible when switching timeframes
-//    - Fixed HTF data handling with proper barmerge settings
-//    - Invalid states properly filtered before visualization
-//
-// ✅ FIX #10: Minimum FVG Threshold
-//    - Added minFVGSizePercent input (percentage of price)
-//    - detectFVG() now validates size before creating FVG
-//    - Filters out micro-gaps that don't meet minimum requirement
-//    - Prevents chart clutter from insignificant gaps
-//
-// ✅ FIX #11: Normal Order Block Display
-//    - showOB toggle now functional (was already present)
-//    - OBs respect all mitigation thresholds
-//    - Separate colors for bullish/bearish OBs
-//    - Can be displayed as boxes or equilibrium lines
-//
-// ✅ FIX #12: Code Generalization
-//    - Refactored all timeframe processing to be consistent
-//    - Single processOneCandle() function handles all TFs
-//    - No hardcoded timeframe-specific logic
-//    - Cleaner, more maintainable code structure
-//
-// ✅ FIX #13: Level Accuracy Verification
-//    - All mitigation calculations use consistent math
-//    - getMitigation() provides accurate penetration measurement
-//    - Threshold comparisons verified with proper decimal conversion
-//    - FVG coverage validated with percentage calculations
-//    - Equilibrium calculated as precise midpoint: (top + bottom) / 2
-//
-// TESTING CHECKLIST:
-// ☐ Test mitigation thresholds at various percentages (25%, 50%, 75%)
-// ☐ Verify 8D, 9D, 10D+ timeframes show correct levels (no weekend anomalies)
-// ☐ Confirm equilibrium-only mode works for all states
-// ☐ Test alerts on different timeframe categories
-// ☐ Validate date range and lookback filtering
-// ☐ Check FVG minimum size filtering (try 0.1%, 0.5%, 1%)
-// ☐ Verify levels persist when switching chart timeframes
-// ☐ Test on multiple symbols (crypto, forex, stocks)
-// ☐ Confirm all 14 daily timeframes (1D-14D) work correctly
-// ☐ Validate info panel displays accurate counts
-//
-// PERFORMANCE OPTIMIZATIONS:
-// - Uses max 500 boxes, lines, labels for optimal rendering
-// - Arrays cleaned up by removing invalidated OBs
-// - HTF detection only on genuine new candles
-// - Efficient mitigation calculations with early exits
-//
-// USAGE RECOMMENDATIONS:
-// 1. Start with Current TF mode to understand behavior
-// 2. Gradually enable High TF checkboxes (1D, 2D, 4D, 1W)
-// 3. Adjust thresholds based on instrument volatility
-// 4. Use equilibrium-only mode for cleaner charts with many timeframes
-// 5. Set appropriate min FVG size for your timeframe
-// 6. Enable alerts only for timeframes you actively trade
-// 7. Use date range for backtesting specific market periods
-// 8. Monitor info panel to track active level counts
-//
-// ============================================================================
+    //     // Enhanced statistics and alerts
+    if barstate.islast
+        // Update statistics table
+        var table stats = table.new(position.top_right, 2, 10, frame_width=1)
+        
+        table.cell(stats, 0, 0, "Statistics", bgcolor = color.new(color.gray, 90), text_color=color.white)
+        table.cell(stats, 1, 0, timeframe.period, bgcolor = color.new(color.gray, 90), text_color=color.white)
+        
+        table.cell(stats, 0, 1, "OBs", bgcolor = color.new(color.gray, 95))
+        table.cell(stats, 1, 1, str.tostring(array.size(array.get(finalObStateMap, OB_STATE).arrOB)), bgcolor = color.new(color.gray, 95))
+        
+        table.cell(stats, 0, 2, "HOBs", bgcolor = color.new(color.gray, 95))
+        table.cell(stats, 1, 2, str.tostring(array.size(array.get(finalObStateMap, HOB_STATE).arrOB)), bgcolor = color.new(color.gray, 95))
+        
+        table.cell(stats, 0, 3, "PHOBs", bgcolor = color.new(color.gray, 95))
+        table.cell(stats, 1, 3, str.tostring(array.size(array.get(finalObStateMap, PHOB_STATE).arrOB)), bgcolor = color.new(color.gray, 95))
+        
+        table.cell(stats, 0, 4, "Mitigated", bgcolor = color.new(color.gray, 95))
+        table.cell(stats, 1, 4, str.tostring(array.size(array.get(finalObStateMap, MITIGATED_HOB_STATE).arrOB)), bgcolor = color.new(color.gray, 95))
+        
+        table.cell(stats, 0, 5, "PBBs", bgcolor = color.new(color.gray, 95))
+        table.cell(stats, 1, 5, str.tostring(array.size(array.get(finalObStateMap, PBB_STATE).arrOB)), bgcolor = color.new(color.gray, 95))
+        
+        // Process alerts if enabled
+        if enablePriceAlerts
+            for ob in finalObs
+                if ob.state != "Invalid"
+                    float eqPrice = (ob.top + ob.bottom) / 2
+                    float distancePercent = math.abs(close - eqPrice) / close * 100
+                    
+                    if distancePercent <= alertDistancePercent
+                        string direction = ob.bullish ? "Bullish" : "Bearish"
+                        string message = direction + " " + ob.state + " Alert: Price within " +
+                                       str.tostring(distancePercent, "#.##") + "% at " + 
+                                       str.tostring(eqPrice, "#.##")
+                        if ob.fvgCount > 0
+                            message += " (Reinforced x" + str.tostring(ob.fvgCount) + ")"
+                        alert(message)
